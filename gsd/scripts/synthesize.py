@@ -7,11 +7,13 @@
     python scripts/synthesize.py ... --voice voices/me.pt --text-file chapter.txt --session --out out/chapter
     python scripts/synthesize.py ... --text "Одна и та же фраза." --renditions 5 --variation natural
     python scripts/synthesize.py ... --text "..." --state energy=0.8 rate=0.5 --stream
+    python scripts/synthesize.py ... --voice voices/me.pt --text "Привіт! Як справи?" --language uk   # ru+uk model
 
 Each rendition is a new sample of the hierarchical latents (never the same twice unless --seed and
 --variation fixed). ``--session`` reads the lines of ``--text-file`` as one continuous performance
 (the dynamic state and the speech memory carry over from line to line). Without ``--codec`` only
-latents are written.
+latents are written. ``--language`` (default ``auto``) picks the language of a multilingual model:
+detected per line from the letters (і ї є ґ -> uk, ы э ъ ё -> ru), else the previous line's / the first.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ def main(argv=None) -> int:
     ap.add_argument("--state", nargs="*", default=[], help="steer the dynamic state: energy=0.8 rate=-0.3 ...")
     ap.add_argument("--session", action="store_true", help="continuous performance across lines")
     ap.add_argument("--stream", action="store_true", help="stream frame by frame and report latency")
+    ap.add_argument("--language", default="auto", help="ru | uk | auto (multilingual models)")
     ap.add_argument("--device", default=None)
     ap.add_argument("--no-ema", action="store_true")
     args = ap.parse_args(argv)
@@ -92,7 +95,7 @@ def main(argv=None) -> int:
 
     kw = dict(guidance=args.guidance, flow_steps=args.flow_steps, steer=steer)
     if args.session:
-        session = SpeechSession(synth, voice, variation=args.variation, seed=args.seed)
+        session = SpeechSession(synth, voice, variation=args.variation, seed=args.seed, language=args.language)
         if steer:
             session.set_state(**steer)
         pieces = []
@@ -100,20 +103,24 @@ def main(argv=None) -> int:
             t0 = time.time()
             lat = session.say_latents(text, guidance=args.guidance, flow_steps=args.flow_steps)
             dur = write(f"{i:04d}", lat)
-            report.append({"line": i, "text": text, "seconds": round(dur, 2), "compute_s": round(time.time() - t0, 3)})
+            report.append({"line": i, "text": text, "language": session.last_language, "seconds": round(dur, 2),
+                           "compute_s": round(time.time() - t0, 3)})
             if synth.backend is not None:
                 pieces.append(synth.decode(lat)[0])
         if pieces:
             save_audio(out / "session.wav", np.concatenate(pieces), sr)
     else:
+        previous = None
         for i, text in enumerate(texts):
+            lang = synth.resolve_language(text, args.language, previous)
+            previous = lang
             for k in range(args.renditions):
                 seed = None if args.seed is None else args.seed + k
                 name = f"{i:04d}_{k}" if args.renditions > 1 else f"{i:04d}"
                 t0 = time.time()
                 if args.stream and synth.backend is not None:
                     chunks, first = [], None
-                    for chunk in synth.stream(text, voice=voice, variation=args.variation, seed=seed, **kw):
+                    for chunk in synth.stream(text, voice=voice, variation=args.variation, seed=seed, language=lang, **kw):
                         first = first if first is not None else time.time() - t0
                         chunks.append(chunk)
                     wav = np.concatenate(chunks)
@@ -121,11 +128,13 @@ def main(argv=None) -> int:
                     dur = len(wav) / sr
                     rec = {"first_audio_ms": round(first * 1000, 1)}
                 else:
-                    lat, _ = synth.generate_latents(text, voice=voice, variation=args.variation, seed=seed, **kw)
+                    lat, _ = synth.generate_latents(text, voice=voice, variation=args.variation, seed=seed, language=lang,
+                                                    **kw)
                     dur = write(name, lat)
                     rec = {}
                 compute = time.time() - t0
-                report.append({"text": text, "rendition": k, "seconds": round(dur, 2), "compute_s": round(compute, 3),
+                report.append({"text": text, "language": lang, "rendition": k, "seconds": round(dur, 2),
+                               "compute_s": round(compute, 3),
                                "rtf": round(compute / max(dur, 1e-6), 3), **rec})
     with open(out / "report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)

@@ -86,9 +86,13 @@ class PhoneticContextEncoder(nn.Module):
         hint: Optional[torch.Tensor] = None,
         hint_mask: Optional[torch.Tensor] = None,
         lookahead: Optional[int] = -1,
+        cond: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """tokens/mask: (B, L). hint/hint_mask: (B, L) per-token emphasis hints. lookahead=-1 -> config."""
+        """tokens/mask: (B, L). hint/hint_mask: (B, L) per-token emphasis hints. lookahead=-1 -> config.
+        cond: (B, dim) added to every symbol (the language: the same letter, another sound)."""
         x = self.emb(tokens)
+        if cond is not None:
+            x = x + cond[:, None, :].to(x.dtype)
         if hint is not None and hint_mask is not None:
             hm = hint_mask.to(x.dtype)
             x = x + self.hint(torch.stack([hint.to(x.dtype) * hm, hm], dim=-1))

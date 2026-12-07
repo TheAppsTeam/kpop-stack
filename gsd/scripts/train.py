@@ -56,6 +56,11 @@ def latent_loaders(cfg: GSDConfig, tok, args):
     train_ds = GSDDataset(cfg.data.train_manifest, cfg, tok, train=True)
     if len(train_ds) == 0:
         raise SystemExit(f"No usable utterances in {cfg.data.train_manifest} (need latents_file; see extract_features.py)")
+    print("languages:", {lang: f"{h:.1f} h x{train_ds.language_repeat.get(lang, 1)}"
+                         for lang, h in sorted(train_ds.language_hours.items())})
+    missing = [lang for lang in cfg.model.languages if lang not in train_ds.language_hours]
+    if missing:
+        print(f"warning: no training data for {missing} (model.languages={list(cfg.model.languages)})")
     grouped = cfg.data.group_batches
     sampler = BucketBatchSampler(
         train_ds.lengths(), tc.batch_size, groups=train_ds.groups() if grouped else None,

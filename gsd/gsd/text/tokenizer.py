@@ -8,6 +8,11 @@ Conventions
   prominence from context.
 - Every token carries the index of the word it belongs to (``-1`` for spaces/punctuation), which links
   text to word-level latents, word alignments and prominence hints.
+- Languages: one alphabet serves Russian and Ukrainian (and Latin text). The Ukrainian letters
+  ``і ї є ґ`` are appended at the end so the ids of existing symbols never change; the apostrophe
+  (``п'ять``, ``сім'я``; ʼ ’ ‘ ` all become ``'``) is part of the word. Shared letters sound different
+  in the two languages (uk ``и`` ~ ru ``ы``, uk ``г`` = [ɦ]): the model gets the language as a separate
+  condition (``model.languages``), see :mod:`gsd.text.languages`.
 """
 
 from __future__ import annotations
@@ -25,7 +30,8 @@ CYRILLIC = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
 DIGITS = "0123456789"
 PUNCT = " .,!?;:-—'\"()…«»"
 STRESS = "+"
-DEFAULT_ALPHABET = PUNCT + LATIN + CYRILLIC + DIGITS + STRESS
+UKRAINIAN = "іїєґ"  # appended last: ids of the symbols above stay the same
+DEFAULT_ALPHABET = PUNCT + LATIN + CYRILLIC + DIGITS + STRESS + UKRAINIAN
 
 _EMPH_OPEN, _EMPH_CLOSE = "\ue000", "\ue001"  # private-use markers that survive normalisation
 _REPLACEMENTS = {
@@ -35,6 +41,8 @@ _REPLACEMENTS = {
     "‘": "'",
     "’": "'",
     "`": "'",
+    "\u02bc": "'",  # modifier letter apostrophe, the official Ukrainian one (п\u02bcять)
+    "\u02b9": "'",
     "–": "—",
     "‒": "—",
     "―": "—",
@@ -44,8 +52,11 @@ _REPLACEMENTS = {
 
 def normalize_text(text: str, lowercase: bool = True) -> str:
     """Unicode/stress/quote normalisation. Numbers are left as digits: expand them beforehand
-    (e.g. with ``num2words(n, lang="ru")``) if the training data spells numbers out."""
-    text = re.sub(r"(\w)\u0301", r"+\1", text)  # combining acute after a vowel -> '+' before it
+    (e.g. with ``num2words(n, lang="ru")`` or ``lang="uk"``) if the training data spells numbers out."""
+    # combining acute after a vowel -> '+' before it; NFD first, so that a decomposed letter with its
+    # own mark (ї = і + U+0308, ё = е + U+0308) followed by the accent is handled too
+    text = unicodedata.normalize("NFD", text)
+    text = re.sub(r"(\w[\u0300-\u036f]*)\u0301", r"+\1", text)
     text = unicodedata.normalize("NFC", text)
     for src, dst in _REPLACEMENTS.items():
         text = text.replace(src, dst)

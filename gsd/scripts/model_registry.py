@@ -4,6 +4,7 @@
     python scripts/model_registry.py list [--markdown]
     python scripts/model_registry.py info pocket_tts
     python scripts/model_registry.py download wav2vec2_ru --out models/
+    python scripts/model_registry.py download w2v_bert_uk --out models/
 
 Roles: codec = latent space GSD models; align/asr = data preparation and evaluation; reference =
 architecture GSD borrows from; baseline = what GSD is compared with; thinker = text brain for live mode.
@@ -101,6 +102,57 @@ MODELS: list[ModelInfo] = [
         ["https://github.com/Den4ikAI/ruaccent", "https://aclanthology.org/2025.coling-main.444"],
         install="pip install ruaccent", tags=["text"],
     ),
+    # -- Ukrainian ----------------------------------------------------------------------------------
+    ModelInfo(
+        "w2v_bert_uk", "w2v-BERT 2.0 Ukrainian v2.1 (Yehor)",
+        "align + asr: украинский CTC — выравнивание слов (align.py --language uk) и буквальный WER",
+        "Apache 2.0 (карточка HF)", True, ["https://huggingface.co/Yehor/w2v-bert-uk-v2.1",
+                                           "https://github.com/egorsmkv/speech-recognition-uk"],
+        hf_repo="Yehor/w2v-bert-uk-v2.1",
+        notes="По карточке: WER 17.34%, CER 3.33% на Common Voice 10 (test). Загружается через AutoModelForCTC "
+              "(Wav2Vec2BertProcessor: input_features, а не input_values) — gsd/training/alignment.py это учитывает.",
+        tags=["align", "asr", "uk"],
+    ),
+    ModelInfo(
+        "whisper_large_v3", "Whisper large-v3 (OpenAI)", "asr: многоязычный ASR (uk, ru) — WER на украинском (--asr auto)",
+        "MIT (репозиторий openai/whisper) — сверить с карточкой HF", False,
+        ["https://huggingface.co/openai/whisper-large-v3", "https://github.com/openai/whisper"],
+        hf_repo="openai/whisper-large-v3",
+        notes="Языковая модель Whisper «исправляет» ошибки произношения: для строгой оценки дополняйте CTC-моделью.",
+        tags=["asr", "uk"],
+    ),
+    ModelInfo(
+        "citrinet_uk", "NVIDIA Citrinet 1024 Ukrainian", "asr: сильный украинский ASR (NeMo)",
+        "проверить карточку", False,
+        ["https://huggingface.co/nvidia/stt_uk_citrinet_1024_gamma_0_25", "https://github.com/egorsmkv/speech-recognition-uk"],
+        hf_repo="nvidia/stt_uk_citrinet_1024_gamma_0_25", install="pip install nemo_toolkit[asr]",
+        notes="В сравнении speech-recognition-uk (очищенный CV10) — около 4.3% WER. В gsd/evaluation/asr.py не "
+              "подключён (нужен NeMo): расшифровки можно сделать отдельно.",
+        tags=["asr", "uk"],
+    ),
+    ModelInfo(
+        "ukrainian_word_stress", "ukrainian-word-stress (lang-uk)", "text: ударения в украинском тексте (prepare_manifest.py --stress auto)",
+        "MIT", True, ["https://pypi.org/project/ukrainian-word-stress/", "https://github.com/lang-uk/ukrainian-word-stress"],
+        install="pip install ukrainian-word-stress  # при первом запуске скачивает модели Stanza (~0.5 ГБ)",
+        notes="Stressifier(stress_symbol=StressSymbol.CombiningAcuteAccent): знак после ударной гласной, "
+              "токенизатор GSD переводит его в '+'. Неоднозначные слова остаются без ударения.",
+        tags=["text", "uk"],
+    ),
+    ModelInfo(
+        "tts_uk", "tts_uk (RAD-TTS++ + Vocos; голоса Tetiana, Lada, Mykyta)", "baseline: украинский TTS",
+        "MIT (по репозиторию)", True, ["https://github.com/egorsmkv/tts_uk"],
+        install="см. README репозитория", notes="Веса RAD-TTS для украинского — Yehor/radtts-uk на Hugging Face.",
+        tags=["baseline", "uk"],
+    ),
+    ModelInfo(
+        "ukrainian_tts_espnet", "ukrainian-tts (robinhad, ESPnet)", "baseline: украинский TTS",
+        "проверить", False, ["https://github.com/robinhad/ukrainian-tts"], tags=["baseline", "uk"],
+    ),
+    ModelInfo(
+        "styletts2_uk", "StyleTTS 2 Ukrainian (patriotyk)", "baseline: украинский StyleTTS 2",
+        "не указана — проверить", False, ["https://huggingface.co/patriotyk/styletts2-ukrainian"],
+        hf_repo="patriotyk/styletts2-ukrainian", tags=["baseline", "uk"],
+    ),
     ModelInfo(
         "vap", "Voice Activity Projection", "reference/teacher: предсказание смены реплик (turn-taking)",
         "проверить", False,
@@ -152,7 +204,7 @@ def print_table(markdown: bool = False) -> None:
         return
     for m in MODELS:
         flag = "" if m.verified else "  [лицензию проверить]"
-        print(f"{m.name:14s} {m.title}{flag}\n{'':15s}{m.role}")
+        print(f"{m.name:22s} {m.title}{flag}\n{'':23s}{m.role}")
 
 
 def main(argv=None) -> int:

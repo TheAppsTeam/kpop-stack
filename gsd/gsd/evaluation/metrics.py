@@ -32,7 +32,7 @@ def edit_distance(a: Sequence, b: Sequence) -> int:
 
 def normalize_for_wer(text: str) -> str:
     t = strip_stress(normalize_text(text.replace("*", "")))
-    t = t.replace("ё", "е")
+    t = t.replace("ё", "е").replace("'", "")  # п'ять = пять for WER (ASR models differ on apostrophes)
     t = re.sub(r"[^\w\s-]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
 

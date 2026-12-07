@@ -12,8 +12,12 @@ Data flow for one frame t (identical in training and streaming inference):
     a_t     ~ FlowHead(noise; [h_t, S_t])                         continuous latent, no quantisation
     heads   : stop, prosody (F0/voicing/energy), breath/pause, VAP turn-taking, articulators
 
-with global conditioning c = MLP([Voice DNA g, z_conv, z_utt]) and memory =
+with global conditioning c = MLP([Voice DNA g, z_conv, z_utt]) (+ language embedding) and memory =
 [sink, text tokens (+ z_word of their word), semantic embeddings, compressed speech memory].
+
+Several languages (``model.languages: [ru, uk]``): a learned language embedding is added to every
+text symbol (the same letter sounds different in Russian and Ukrainian) and to c (accent, rhythm).
+Both are zero-initialised, so a model warm-started from a one-language checkpoint starts unchanged.
 
 The same weights serve the reading mode (full text known, lookahead=None) and the live mode (text
 arrives incrementally, ``update_text``; train with ``text.lookahead`` set) — one core, two modes.
@@ -121,6 +125,13 @@ class GSDModel(nn.Module):
         self.word_latent_proj = nn.Linear(hc.word_dim, d)
         cond_in = cfg.voice.dim + hc.conv_dim + hc.utt_dim
         self.cond_proj = nn.Sequential(nn.Linear(cond_in, d), nn.SiLU(), nn.Linear(d, d))
+        self.languages = tuple(cfg.languages) or ("ru",)
+        self.lang_text = self.lang_cond = None
+        if len(self.languages) > 1:
+            self.lang_text = nn.Embedding(len(self.languages), d)
+            self.lang_cond = nn.Embedding(len(self.languages), d)
+            nn.init.zeros_(self.lang_text.weight)
+            nn.init.zeros_(self.lang_cond.weight)
         # dynamics -------------------------------------------------------------------------------
         self.obs_dim = Da + (1 if cfg.use_breath else 0) + (Da + 1 if cfg.duplex else 0)
         self.state = DynamicSpeechState(self.obs_dim, d, cfg.state)
@@ -170,6 +181,14 @@ class GSDModel(nn.Module):
     # ==========================================================================================
     # Conditioning
     # ==========================================================================================
+    def language_ids(self, codes: Union[str, Sequence[Optional[str]], None], batch_size: int = 1) -> torch.Tensor:
+        """Language codes -> (B,) indices into ``cfg.languages`` (None/"" -> the first language)."""
+        from gsd.text.languages import language_index
+
+        if codes is None or isinstance(codes, str):
+            codes = [codes] * batch_size
+        return torch.as_tensor([language_index(self.languages, c) for c in codes], dtype=torch.long, device=self.device)
+
     def encode_text(
         self,
         tokens: torch.Tensor,
@@ -179,8 +198,10 @@ class GSDModel(nn.Module):
         hint: Optional[torch.Tensor] = None,
         hint_mask: Optional[torch.Tensor] = None,
         lookahead: Optional[int] = -1,
+        lang_ids: Optional[torch.Tensor] = None,
     ):
-        h = self.text_encoder(tokens, token_mask, hint, hint_mask, lookahead)
+        lang = self.lang_text(lang_ids) if self.lang_text is not None and lang_ids is not None else None
+        h = self.text_encoder(tokens, token_mask, hint, hint_mask, lookahead, cond=lang)
         return h, _masked_avg(h, token_mask), word_pool(h, word_ids, n_words)
 
     def voice_embedding(
@@ -203,8 +224,11 @@ class GSDModel(nn.Module):
             g = torch.where(drop[:, None], self.voice.null.to(g), g)
         return g
 
-    def global_condition(self, voice: torch.Tensor, z: dict) -> torch.Tensor:
-        return self.cond_proj(torch.cat([voice, z["conv"].to(voice), z["utt"].to(voice)], dim=-1))
+    def global_condition(self, voice: torch.Tensor, z: dict, lang_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        c = self.cond_proj(torch.cat([voice, z["conv"].to(voice), z["utt"].to(voice)], dim=-1))
+        if self.lang_cond is not None and lang_ids is not None:
+            c = c + self.lang_cond(lang_ids).to(c)
+        return c
 
     def compress_utterance(self, latents: torch.Tensor, mask: Optional[torch.Tensor] = None, role: int = SELF):
         """Raw latents (B, T, Da) of a finished utterance -> speech memory tokens (B, n, d)."""
@@ -363,8 +387,11 @@ class GSDModel(nn.Module):
         word_mask = batch["word_mask"].bool()
         W = word_mask.shape[1]
         hint, hint_mask = self._training_hints(batch)
+        lang = batch.get("lang_ids")
+        if lang is None and self.lang_text is not None:
+            lang = torch.zeros(B, dtype=torch.long, device=dev)
         text_h, summary, word_feats = self.encode_text(
-            batch["tokens"], batch["token_mask"], batch["word_ids"], W, hint, hint_mask
+            batch["tokens"], batch["token_mask"], batch["word_ids"], W, hint, hint_mask, lang_ids=lang
         )
         g = self.voice_embedding(batch.get("ref_latents"), batch.get("ref_mask"), batch.get("voice_ids"), B, voice_drop)
         ctx = batch.get("ctx_latents")
@@ -386,7 +413,7 @@ class GSDModel(nn.Module):
             ctx_n,
             ctx_self,
         )
-        c = self.global_condition(g, z)
+        c = self.global_condition(g, z, lang)  # the language stays in both CFG branches
         speech = speech_mask = None
         if ctx_n is not None:
             tok = self.speech_memory.compress(ctx_n, ctx_mask, batch.get("ctx_role", torch.zeros(B, dtype=torch.long, device=dev)))
@@ -567,6 +594,7 @@ class GSDModel(nn.Module):
         state_noise_scale: Optional[float] = None,
         lookahead: Optional[int] = -1,
         generator: Optional[torch.Generator] = None,
+        lang_ids: Optional[torch.Tensor] = None,
     ) -> GenerationState:
         """Set up generation of one utterance.
 
@@ -574,6 +602,7 @@ class GSDModel(nn.Module):
         the hierarchy (e.g. keep z_conv for a whole conversation). state: carried-over S from the end
         of the previous utterance (continuity). steer: {"energy": 0.5, ...} target values for the
         interpretable state dimensions (the state drifts towards them, it does not jump).
+        lang_ids: (B,) indices into ``cfg.languages`` (see ``language_ids``); None = the first language.
         """
         cfg = self.cfg
         B = tokens.shape[0]
@@ -584,7 +613,9 @@ class GSDModel(nn.Module):
         hint = hint_mask = None
         if emphasis is not None and emphasis.any():
             hint, hint_mask = emphasis.float() * emphasis_strength, emphasis > 0
-        text_h, summary, word_feats = self.encode_text(tokens, token_mask, word_ids, W, hint, hint_mask, lookahead)
+        if lang_ids is None and self.lang_text is not None:
+            lang_ids = torch.zeros(B, dtype=torch.long, device=dev)
+        text_h, summary, word_feats = self.encode_text(tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, lang_ids)
         if voice is None:
             voice = self.voice_embedding(ref_latents, ref_mask, voice_ids, B)
         elif voice.dim() == 1:
@@ -601,10 +632,10 @@ class GSDModel(nn.Module):
             z_utt=z.get("utt"),
             z_word=z.get("word"),
         )
-        c = self.global_condition(voice, zz)
+        c = self.global_condition(voice, zz, lang_ids)
         memory, mmask = self.build_memory(text_h, token_mask, word_ids, zz.get("word"), semantic, semantic_mask, speech, speech_mask)
         if guidance != 1.0:
-            c_u = self.global_condition(self.voice.null[None].expand(B, -1).to(voice), zz)
+            c_u = self.global_condition(self.voice.null[None].expand(B, -1).to(voice), zz, lang_ids)
             _, mmask_u = self.build_memory(
                 text_h, token_mask, word_ids, zz.get("word"), semantic, semantic_mask, speech, speech_mask,
                 text_drop=torch.ones(B, dtype=torch.bool, device=dev),
@@ -644,6 +675,7 @@ class GSDModel(nn.Module):
             finished=torch.zeros(B, dtype=torch.bool, device=dev),
         )
         gs.extra["text_len"] = token_mask.sum(1)
+        gs.extra["lang_ids"] = lang_ids
         return gs
 
     @torch.no_grad()
@@ -669,7 +701,9 @@ class GSDModel(nn.Module):
         hint = hint_mask = None
         if emphasis is not None and emphasis.any():
             hint, hint_mask = emphasis.float() * emphasis_strength, emphasis > 0
-        text_h, _, word_feats = self.encode_text(tokens, token_mask, word_ids, W, hint, hint_mask, lookahead)
+        text_h, _, word_feats = self.encode_text(
+            tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, gs.extra.get("lang_ids")
+        )
         if W > 0:
             mu, lv = self.hierarchy.prior_word(word_feats, word_mask, gs.z["utt"])
             zw = reparameterize(mu, lv, gs.temperatures[2])

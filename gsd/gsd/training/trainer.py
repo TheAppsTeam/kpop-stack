@@ -172,15 +172,31 @@ class Trainer:
         return True
 
     def warm_start(self, path: str) -> dict:
-        """Non-strict load (e.g. from a smaller/older run); reports missing/unexpected keys."""
+        """Non-strict load (e.g. from a smaller/older run); reports missing/unexpected keys.
+
+        Embedding tables that grew (more symbols in the alphabet, more languages, more enrolled
+        voices) keep the rows of the checkpoint; the new rows keep their fresh initialisation."""
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         state = ckpt.get("ema") or ckpt.get("model") or ckpt
         own = self.model.state_dict()
-        compatible = {k: v for k, v in state.items() if k in own and own[k].shape == v.shape}
+        tables = {f"{name}.weight" for name, m in self.model.named_modules() if isinstance(m, torch.nn.Embedding)}
+        compatible, grown = {}, []
+        for k, v in state.items():
+            if k not in own:
+                continue
+            if own[k].shape == v.shape:
+                compatible[k] = v
+            elif k in tables and v.dim() == 2 and own[k].shape[1] == v.shape[1]:
+                merged = own[k].clone()
+                n = min(merged.shape[0], v.shape[0])
+                merged[:n] = v[:n].to(merged)
+                compatible[k] = merged
+                grown.append(k)
         result = self.model.load_state_dict(compatible, strict=False)
         if self.ema is not None:
             self.ema = EMA(self.model, self.tc.ema_decay)
-        return {"loaded": len(compatible), "missing": list(result.missing_keys), "skipped": [k for k in state if k not in compatible]}
+        return {"loaded": len(compatible), "grown": grown, "missing": list(result.missing_keys),
+                "skipped": [k for k in state if k not in compatible]}
 
     # -- logging --------------------------------------------------------------------------------
     def log(self, record: dict) -> None:

@@ -149,6 +149,11 @@ def test_registries_and_recording_plan(tmp_path, capsys):
     assert rv.main(["--speaker", "me", "--out", str(tmp_path), "--import-dir", str(takes)]) == 0
     rec = json.loads((tmp_path / "recordings.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert rec["group"] == first[0] and "*" not in rec["transcript"] or rec["style"] == "emphasis"
+    assert rec["language"] == "ru"
+    assert rv.main(["--speaker", "me", "--out", str(tmp_path / "uk"), "--plan",
+                    "--prompts", str(ROOT / "prompts" / "uk_phonetic.txt")]) == 0
+    uk_rows = (tmp_path / "uk" / "plan.csv").read_text(encoding="utf-8").splitlines()
+    assert len(uk_rows) > 300 and uk_rows[1].endswith(",uk")
 
 
 def test_prepare_dialogs(corpus, tmp_path):

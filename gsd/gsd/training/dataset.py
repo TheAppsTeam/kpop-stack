@@ -57,21 +57,40 @@ def read_jsonl(path: Union[str, Path]) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def read_manifests(spec: Union[str, Path]) -> tuple[list[dict], Path]:
-    """One manifest or a glob of manifests (e.g. shards ``train_gsd.shard*of4.jsonl``), concatenated.
-
-    Returns the records and the folder relative paths are resolved against (that of the first file).
-    """
+def manifest_files(spec: Union[str, Path]) -> list[str]:
+    """Files of a manifest spec: a path, a glob (shards ``train_gsd*.jsonl``, corpora
+    ``data/*/gsd/train_gsd*.jsonl``) or several of them separated by commas."""
     import glob
 
-    spec = str(spec)
-    files = sorted(glob.glob(spec)) if any(ch in spec for ch in "*?[") else [spec]
+    files: list[str] = []
+    for part in [p.strip() for p in str(spec).split(",") if p.strip()]:
+        found = sorted(glob.glob(part)) if any(ch in part for ch in "*?[") else [part]
+        if not found:
+            raise FileNotFoundError(f"No manifest matches '{part}'")
+        files.extend(f for f in found if f not in files)
     if not files:
-        raise FileNotFoundError(f"No manifest matches '{spec}'")
+        raise FileNotFoundError(f"No manifest in '{spec}'")
+    return files
+
+
+def read_manifests(spec: Union[str, Path]) -> tuple[list[dict], Path]:
+    """Records of all manifests of ``spec`` (see :func:`manifest_files`), concatenated.
+
+    Every record remembers the folder of its own manifest in ``_root`` (relative paths resolve against
+    it, so corpora in different folders can be mixed); the second value is the first file's folder.
+    """
+    files = manifest_files(spec)
     records: list[dict] = []
     for fn in files:
-        records.extend(read_jsonl(fn))
+        root = str(Path(fn).parent)
+        for r in read_jsonl(fn):
+            r.setdefault("_root", root)
+            records.append(r)
     return records, Path(files[0]).parent
+
+
+def record_root(r: dict, default: Path) -> Path:
+    return Path(r["_root"]) if r.get("_root") else default
 
 
 def write_jsonl(path: Union[str, Path], records: Sequence[dict]) -> None:
@@ -223,6 +242,19 @@ def word_tensors(spans_s: Sequence[Optional[tuple]], a: int, T: int, frame_rate:
 # ----------------------------------------------------------------------------------------------
 
 
+def language_repeats(hours: dict, alpha: float, max_repeat: int = 50) -> dict:
+    """How many times to repeat the utterances of each language so that its share of the training
+    batches is proportional to hours**alpha (temperature sampling as in multilingual LMs).
+
+    The largest language is not repeated; e.g. 1000 h ru + 10 h uk with alpha=0.5 -> uk x10
+    (share 1:10 by hours^0.5 instead of 1:100)."""
+    if not hours:
+        return {}
+    weight = {lang: max(h, 1e-9) ** (alpha - 1.0) for lang, h in hours.items()}  # per-hour sampling weight
+    base = min(weight.values())
+    return {lang: int(min(max_repeat, max(1, round(w / base)))) for lang, w in weight.items()}
+
+
 class GSDDataset(Dataset):
     def __init__(
         self,
@@ -246,7 +278,10 @@ class GSDDataset(Dataset):
         self.ctx_max = context_max_frames
         self.ctx_gap = context_max_gap_s
         self.ctx_drop = context_drop_prob if train else 0.0
+        self.languages = list(mc.languages) or ["ru"]
+        self.default_language = dc.default_language or self.languages[0]
         self.index: list[int] = []
+        unknown: dict[str, int] = defaultdict(int)
         for i, r in enumerate(self.records):
             if "latents_file" not in r:
                 continue
@@ -255,7 +290,15 @@ class GSDDataset(Dataset):
                 continue
             if n > dc.max_frames and not r.get("words") and "partner_latents_file" not in r:
                 continue  # too long and cannot be cropped consistently with the text
+            if self.language_of(r) not in self.languages:
+                unknown[self.language_of(r)] += 1
+                continue
             self.index.append(i)
+        if unknown:
+            raise ValueError(
+                f"{manifest}: records in languages {dict(unknown)} that the model does not have "
+                f"(model.languages={self.languages}). Add them to model.languages or filter the manifest."
+            )
         self.by_speaker: dict[str, list[int]] = defaultdict(list)
         sessions: dict[str, list[int]] = defaultdict(list)
         for i in self.index:
@@ -283,8 +326,20 @@ class GSDDataset(Dataset):
         self.voice_ids = {s: i for i, s in enumerate(sorted(self.by_speaker)[:n_enr])} if n_enr > 0 else {}
         groups = sorted({str(r["group"]) for r in self.records if r.get("group") is not None})
         self.group_ids = {g: i for i, g in enumerate(groups)}
+        self.language_hours: dict[str, float] = defaultdict(float)
+        for i in self.index:
+            self.language_hours[self.language_of(self.records[i])] += self.frames_of(self.records[i]) / self.fr / 3600
+        self.language_repeat = {lang: 1 for lang in self.language_hours}
+        if train and len(self.language_hours) > 1 and dc.language_sampling_alpha != 1.0:
+            self.language_repeat = language_repeats(
+                self.language_hours, dc.language_sampling_alpha, dc.max_language_repeat
+            )
+            self.index = [i for i in self.index for _ in range(self.language_repeat[self.language_of(self.records[i])])]
 
     # -- helpers ------------------------------------------------------------------------------------
+    def language_of(self, r: dict) -> str:
+        return str(r.get("language") or self.default_language)
+
     def frames_of(self, r: dict) -> int:
         if r.get("latent_frames") is not None:
             return int(r["latent_frames"])
@@ -296,8 +351,11 @@ class GSDDataset(Dataset):
     def groups(self) -> list[int]:
         return [self.group_ids.get(str(self.records[i].get("group")), -1) for i in self.index]
 
+    def _path(self, r: dict, key: str) -> Path:
+        return resolve_path(r[key], record_root(r, self.root))
+
     def _load(self, key: str, r: dict) -> torch.Tensor:
-        return load_latents(resolve_path(r[key], self.root), self.Da)
+        return load_latents(self._path(r, key), self.Da)
 
     def __len__(self) -> int:
         return len(self.index)
@@ -383,13 +441,14 @@ class GSDDataset(Dataset):
             "speaker": str(r.get("speaker", "")),
             "is_end": bool(r.get("is_end", True)) and b == T_full,
             "voice_id": self.voice_ids.get(str(r.get("speaker", "")), -1),
+            "lang_id": self.languages.index(self.language_of(r)),
             "group": self.group_ids.get(str(r.get("group")), -1) if r.get("group") is not None else -1,
         }
         spans, valid = word_tensors(spans_s, a, T, self.fr)
         item["word_spans"], item["span_mask"] = spans, valid
         feats = None
         if r.get("features_file"):
-            feats = load_features(resolve_path(r["features_file"], self.root))
+            feats = load_features(self._path(r, "features_file"))
         f0_ref = self.f0_ref.get(item["speaker"], 0.0)
         pros = prosody_targets(
             feats, a, T, self.k, self.fr, self.cfg.model.state.probe_window, self.cfg.model.state.targets, f0_ref
@@ -410,7 +469,7 @@ class GSDDataset(Dataset):
                 partner = torch.cat([partner, partner.new_zeros(T - partner.shape[0], self.Da)])
             item["partner_latents"] = partner
             if r.get("vad_file"):
-                with np.load(resolve_path(r["vad_file"], self.root)) as vf:
+                with np.load(self._path(r, "vad_file")) as vf:
                     va = np.asarray(vf["va"], dtype=np.float32)
                     va_rate = float(vf["rate"]) if "rate" in vf.files else 50.0
                 per = int(round(va_rate / self.fr))
@@ -423,14 +482,14 @@ class GSDDataset(Dataset):
                 labels, ok = vap_labels(va[a * per :], va_rate, self.fr, T, self.cfg.model.vap_bins_s)
                 item["vap_labels"], item["vap_valid"] = labels, ok
         if r.get("artic_file"):
-            art = np.load(resolve_path(r["artic_file"], self.root)).astype(np.float32)
+            art = np.load(self._path(r, "artic_file")).astype(np.float32)
             A = art.shape[-1]
             sub = art[a * self.k : (a + T) * self.k]
             pad = np.zeros((T * self.k, A), np.float32)
             pad[: sub.shape[0]] = sub
             item["artic"] = pad.reshape(T, self.k * A)
         if r.get("semantic_file"):
-            item["semantic"] = np.load(resolve_path(r["semantic_file"], self.root)).astype(np.float32)
+            item["semantic"] = np.load(self._path(r, "semantic_file")).astype(np.float32)
         return item
 
 
@@ -439,6 +498,7 @@ class GSDDataset(Dataset):
 # ----------------------------------------------------------------------------------------------
 
 _SYLLABLES = ["ма", "ло", "ри", "ка", "ну", "те", "до", "си", "ва", "ле", "по", "зу", "ха", "ми", "ро"]
+_SYLLABLES_UK = ["ма", "ло", "ри", "ка", "ну", "те", "до", "сі", "ва", "ле", "по", "зу", "ха", "ми", "ро", "їж", "єв", "ґа"]
 
 
 class SyntheticDataset(Dataset):
@@ -472,22 +532,30 @@ class SyntheticDataset(Dataset):
         self.k = mc.prosody_subframes
         self.char_emb = rng.normal(size=(tokenizer.vocab_size, self.Da)).astype(np.float32)
         self.spk_emb = (0.7 * rng.normal(size=(n_speakers, self.Da))).astype(np.float32)
-        self.vowels = set("аеёиоуыэюяaeiouy")
+        self.vowels = set("аеёиоуыэюяaeiouyіїє")
+        # several languages: the same letters sound different (a per-language shift of every vowel)
+        self.languages = list(mc.languages) or ["ru"]
+        self.lang_vowel = (0.8 * rng.normal(size=(len(self.languages), self.Da))).astype(np.float32)
+        self.lang_vowel[0] = 0.0
 
     def __len__(self) -> int:
         return self.n_items
 
-    def text_for(self, i: int) -> str:
+    def language_for(self, i: int) -> int:
+        return i % len(self.languages) if len(self.languages) > 1 else 0
+
+    def text_for(self, i: int, lang: int = 0) -> str:
         rng = np.random.default_rng(self.seed * 100003 + i)
         n_words = int(rng.integers(1, self.max_words + 1))
-        words = ["".join(rng.choice(_SYLLABLES, size=int(rng.integers(1, 3)))) for _ in range(n_words)]
+        syl = _SYLLABLES_UK if self.languages[lang] == "uk" else _SYLLABLES
+        words = ["".join(rng.choice(syl, size=int(rng.integers(1, 3)))) for _ in range(n_words)]
         text = " ".join(words)
         if n_words > 2 and rng.random() < 0.5:
             cut = int(rng.integers(1, n_words - 1))
             text = " ".join(words[:cut]) + ", " + " ".join(words[cut:])
         return text + rng.choice([".", "?", "!"])
 
-    def render(self, text: str, speaker: int, rng: np.random.Generator, rate: float = 1.0):
+    def render(self, text: str, speaker: int, rng: np.random.Generator, rate: float = 1.0, lang: int = 0):
         tok = self.tok.encode(text)
         durs = []
         for tid, wid in zip(tok.ids, tok.word_ids):
@@ -509,6 +577,8 @@ class SyntheticDataset(Dataset):
             ch = self.tok.decode([tid])
             for _ in range(d):
                 x[t] = self.char_emb[tid] + self.spk_emb[speaker]
+                if ch in self.vowels:
+                    x[t] += self.lang_vowel[lang]
                 s, e = t * self.k, (t + 1) * self.k
                 if wid >= 0:
                     voiced = ch in self.vowels or rng.random() < 0.3
@@ -531,13 +601,14 @@ class SyntheticDataset(Dataset):
         i = i + self.offset
         rng = np.random.default_rng(self.seed * 7919 + i + 1)
         speaker = i % self.n_speakers
-        text = self.text_for(i)
-        tok, x, feats, spans = self.render(text, speaker, rng)
+        lang = self.language_for(i // max(self.n_speakers, 1))
+        text = self.text_for(i, lang)
+        tok, x, feats, spans = self.render(text, speaker, rng, lang=lang)
         T = x.shape[0]
         mc = self.cfg.model
         pros = prosody_targets(feats, 0, T, self.k, mc.frame_rate, mc.state.probe_window, mc.state.targets)
-        ref_text = self.text_for(i + 7919)
-        _, ref, _, _ = self.render(ref_text, speaker, rng)
+        ref_text = self.text_for(i + 7919, lang)
+        _, ref, _, _ = self.render(ref_text, speaker, rng, lang=lang)
         valid = np.ones(len(tok.words), dtype=bool)
         item = {
             "latents": torch.from_numpy(x),
@@ -549,6 +620,7 @@ class SyntheticDataset(Dataset):
             "speaker": f"syn{speaker}",
             "is_end": True,
             "voice_id": speaker if mc.voice.n_enrolled > speaker else -1,
+            "lang_id": lang,
             "group": -1,
             "word_spans": spans,
             "span_mask": valid,
@@ -627,6 +699,7 @@ def collate(items: list[dict]) -> dict:
     batch["ref_latents"] = _pad(refs, R, trailing=(Da,))
     batch["ref_mask"] = _mask([r.shape[0] if r is not None else 0 for r in refs], R)
     batch["voice_ids"] = torch.as_tensor([int(it.get("voice_id", -1)) for it in items], dtype=torch.long)
+    batch["lang_ids"] = torch.as_tensor([int(it.get("lang_id", 0)) for it in items], dtype=torch.long)
     ctxs = [it.get("ctx_latents") for it in items]
     C = max([0] + [c.shape[0] for c in ctxs if c is not None])
     batch["ctx_latents"] = _pad(ctxs, C, trailing=(Da,))

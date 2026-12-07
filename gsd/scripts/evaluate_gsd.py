@@ -14,8 +14,13 @@ What is measured (docs/06_EVALUATION.md has the targets):
   distribution     MMD between utterance-level latent statistics of generated and real speech
   speed            real-time factor of generation (+ decoding with a codec)
 
-The chosen texts are written to ``<out>/texts.txt``: synthesise them with another system (e.g. Track A,
-``pocket_track_a.py generate --text-file``) and score its wavs with ``evaluate_wavs.py`` on the same texts.
+The chosen texts are written to ``<out>/texts.txt`` (their languages to ``languages.txt``): synthesise
+them with another system (e.g. Track A, ``pocket_track_a.py generate --text-file``) and score its wavs
+with ``evaluate_wavs.py`` on the same texts.
+
+Languages: every record is synthesised in its own language (``language`` field); ``--asr auto`` picks a
+recogniser per language (ru: GigaAM, uk: Whisper large-v3), ``--language uk`` evaluates one language
+only. With several languages the summary also has ``metric[lang]`` rows.
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ from gsd.evaluation.metrics import (
 from gsd.runtime.inference import GSDSynthesizer
 from gsd.text.tokenizer import normalize_text, strip_stress
 from gsd.training.aux_models import load_aux_checkpoint
-from gsd.training.dataset import load_latents, read_jsonl, resolve_path
+from gsd.training.dataset import load_latents, read_manifests, record_root, resolve_path
 
 
 def plain(text: str) -> str:
@@ -67,7 +72,9 @@ def main(argv=None) -> int:
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--manifest", required=True, help="held-out GSD manifest (with latents_file)")
     ap.add_argument("--codec", default=None)
-    ap.add_argument("--asr", default=None, help="hf:<model> | gigaam:<variant> (needs --codec)")
+    ap.add_argument("--asr", default=None,
+                    help="hf:<model> | gigaam:<variant> | auto (per language) | ru=<spec>,uk=<spec> (needs --codec)")
+    ap.add_argument("--language", default=None, help="evaluate only records of this language")
     ap.add_argument("--recognizer", default=None, help="latent_asr checkpoint (works without a codec)")
     ap.add_argument("--speaker-encoder", default=None, help="latent_spk checkpoint")
     ap.add_argument("--n-texts", type=int, default=30)
@@ -89,14 +96,23 @@ def main(argv=None) -> int:
     if args.asr:
         if synth.backend is None:
             ap.error("--asr needs --codec (audio has to be decoded)")
-        from gsd.evaluation.asr import build_asr
+        from gsd.evaluation.asr import ASRPool
 
-        asr = build_asr(args.asr, device=device)
+        asr = ASRPool(args.asr, device=device)
     recognizer = load_aux_checkpoint(args.recognizer, device) if args.recognizer else None
     spk_enc = load_aux_checkpoint(args.speaker_encoder, device) if args.speaker_encoder else None
 
-    manifest = Path(args.manifest)
-    records = [r for r in read_jsonl(manifest) if r.get("latents_file") and (r.get("transcript") or "").strip()]
+    all_records, root = read_manifests(args.manifest)
+    default_lang = synth.languages[0]
+
+    def lang_of(r: dict) -> str:
+        return str(r.get("language") or default_lang)
+
+    records = [r for r in all_records if r.get("latents_file") and (r.get("transcript") or "").strip()
+               and (args.language is None or lang_of(r) == args.language)
+               and lang_of(r) in synth.languages]
+    if not records:
+        ap.error(f"no usable records in {args.manifest} (languages of the model: {list(synth.languages)})")
     by_speaker, by_group = defaultdict(list), defaultdict(list)
     for i, r in enumerate(records):
         by_speaker[str(r.get("speaker", ""))].append(i)
@@ -118,7 +134,7 @@ def main(argv=None) -> int:
     chosen = sorted(chosen, key=lambda i: not in_group(i))[: args.n_texts]
 
     def real_latents(i: int) -> torch.Tensor:
-        return load_latents(resolve_path(records[i]["latents_file"], manifest.parent), Da)
+        return load_latents(resolve_path(records[i]["latents_file"], record_root(records[i], root)), Da)
 
     def norm(lat: torch.Tensor) -> torch.Tensor:
         return model.normalize(lat.to(device).float()).cpu()
@@ -127,11 +143,14 @@ def main(argv=None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     with open(out / "texts.txt", "w", encoding="utf-8") as f:  # the same texts for other systems (evaluate_wavs.py)
         f.writelines(records[i]["transcript"].replace("\n", " ").strip() + "\n" for i in chosen)
+    with open(out / "languages.txt", "w", encoding="utf-8") as f:
+        f.writelines(lang_of(records[i]) + "\n" for i in chosen)
     per_text, gen_feats, real_feats = [], [], []
     tot_compute = tot_audio = 0.0
     for n, i in enumerate(chosen):
         r = records[i]
         text = r["transcript"]
+        lang = lang_of(r)
         spk = str(r.get("speaker", ""))
         refs = [j for j in by_speaker[spk] if j != i] or [i]
         ref_lat = real_latents(rng.choice(refs))
@@ -145,7 +164,7 @@ def main(argv=None) -> int:
             traj = []
             t0 = time.time()
             gs, batch = synth.prepare(text, voice=voice, variation=args.variation, seed=args.seed * 1000 + k,
-                                      guidance=args.guidance, flow_steps=args.flow_steps)
+                                      guidance=args.guidance, flow_steps=args.flow_steps, language=lang)
             with torch.no_grad():
                 lat, lengths = model.generate(gs, model.max_frames_for_text(batch["n_chars"][0]),
                                               callback=lambda t, x, info: traj.append(info["state"][0].cpu()))
@@ -166,12 +185,12 @@ def main(argv=None) -> int:
                 f0_contours.append(pros["logf0"][v] - pros["logf0"][v].mean() if v.sum() > 5 else pros["logf0"][:0])
                 f0_rows.append(f0_statistics(pros["logf0"], pros["vuv"]))
                 if asr is not None:
-                    hyps.append(asr(wav, synth.sample_rate))
+                    hyps.append(asr(wav, synth.sample_rate, lang))
                 if k == 0:
                     from gsd.audio import save_audio
 
                     save_audio(out / f"{n:03d}.wav", wav, synth.sample_rate)
-        row: dict = {"text": text, "speaker": spk, "real_s": round(real.shape[0] / fr, 2),
+        row: dict = {"text": text, "language": lang, "speaker": spk, "real_s": round(real.shape[0] / fr, 2),
                      "gen_s": [round(d, 2) for d in durs], "duration_cv": duration_cv(durs)}
         clip = args.max_dtw_frames
         row["latent_variability"] = pairwise_variability([g[:clip].numpy() for g in gens])
@@ -225,6 +244,13 @@ def main(argv=None) -> int:
     }
     if len(gen_feats) >= 4 and len(real_feats) >= 4:
         summary["mmd_utterance"] = mmd_rbf(np.stack(gen_feats), np.stack(real_feats))
+    langs = sorted({r["language"] for r in per_text})
+    if len(langs) > 1:
+        for lang in langs:
+            rows = [r for r in per_text if r["language"] == lang]
+            summary[f"texts[{lang}]"] = len(rows)
+            for key in ("wer", "cer", "latent_cer", "speaker_sim", "duration_cv", "latent_variability"):
+                summary[f"{key}[{lang}]"] = nanmean([r.get(key) for r in rows])
     with open(out / "report.json", "w", encoding="utf-8") as f:
         json.dump({"summary": summary, "per_text": per_text, "checkpoint": args.checkpoint}, f,
                   ensure_ascii=False, indent=1, default=float)

@@ -4,11 +4,12 @@
 Output: ``<out>/train.jsonl`` and ``<out>/valid.jsonl``, one utterance per line::
 
     {"path": "/abs/file.wav", "start": 0.0, "duration": 3.42, "transcript": "...", "speaker": "spk",
-     "audio_filepath": "/abs/file.wav", "session": "book1/ch03"}
+     "audio_filepath": "/abs/file.wav", "session": "book1/ch03", "language": "ru"}
 
 Formats
   pairs     audio files with a sibling transcript (x.wav + x.txt / x.lab), any folder depth
-  ljspeech  metadata.csv with ``id|text[|normalized]`` and wavs/<id>.wav
+  ljspeech  metadata.csv with ``id|text[|normalized]`` and wavs/<id>.wav; a folder is searched recursively,
+            so M-AILABS (by_book/<gender>/<speaker>/<book>/metadata.csv) works as is
   nemo      JSONL with audio_filepath / text / duration (Golos and many ASR corpora)
   tsv       delimited table (Common Voice: --audio-dir clips --text-column sentence --speaker-column client_id)
   parquet   Hugging Face parquet shards with an audio column ({"bytes": ...}); audio is written to <out>/audio
@@ -18,6 +19,15 @@ Examples
   python scripts/prepare_manifest.py --format pairs --input data/own/wav --speaker me --out data/own
   python scripts/prepare_manifest.py --format parquet --input data/raw/balalaika --text-column text \
       --speaker-column speaker --out data/ru
+  # Ukrainian (records get "language": "uk"; stress by ukrainian-word-stress)
+  python scripts/prepare_manifest.py --format parquet --input data/raw/lada --language uk --stress auto \
+      --speaker lada --out data/uk/lada
+  python scripts/prepare_manifest.py --format ljspeech --input data/raw/uk_UK/by_book --language uk \
+      --stress auto --speaker-prefix mailabs_ --out data/uk/mailabs
+
+Several corpora in one training run: give every corpus its own folder and list them with a glob
+(``data.train_manifest: data/*/gsd/train_gsd*.jsonl``); ``--speaker-prefix`` keeps speaker names of
+different corpora apart (the voice reference of an utterance is drawn from the same speaker).
 """
 
 from __future__ import annotations
@@ -69,16 +79,23 @@ def read_pairs(inp: Path, args) -> Iterator[dict]:
 
 
 def read_ljspeech(inp: Path, args) -> Iterator[dict]:
-    meta = inp / "metadata.csv" if inp.is_dir() else inp
-    wavs = meta.parent / "wavs"
-    with open(meta, encoding="utf-8") as f:
-        for line in f:
-            parts = line.rstrip("\n").split("|")
-            if len(parts) < 2:
-                continue
-            text = parts[2] if len(parts) > 2 and parts[2] and not args.raw_text else parts[1]
-            yield {"path": wavs / f"{parts[0]}.wav", "transcript": text, "speaker": args.speaker or meta.parent.name,
-                   "session": meta.parent.name}
+    if inp.is_dir():
+        metas = [inp / "metadata.csv"] if (inp / "metadata.csv").exists() else sorted(inp.rglob("metadata.csv"))
+    else:
+        metas = [inp]
+    for meta in metas:
+        wavs = meta.parent / "wavs"
+        # M-AILABS: .../by_book/<gender>/<speaker>/<book>/metadata.csv -> speaker = <speaker>, session = <book>
+        mailabs = "by_book" in meta.parts and len(meta.parts) >= 3
+        speaker = args.speaker or (meta.parent.parent.name if mailabs else meta.parent.name)
+        with open(meta, encoding="utf-8") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("|")
+                if len(parts) < 2:
+                    continue
+                text = parts[2] if len(parts) > 2 and parts[2] and not args.raw_text else parts[1]
+                yield {"path": wavs / f"{parts[0]}.wav", "transcript": text, "speaker": speaker,
+                       "session": f"{speaker}/{meta.parent.name}" if mailabs else meta.parent.name}
 
 
 def read_nemo(inp: Path, args) -> Iterator[dict]:
@@ -159,13 +176,39 @@ READERS = {"pairs": read_pairs, "ljspeech": read_ljspeech, "nemo": read_nemo, "t
 # ----------------------------------------------------------------------------------------------
 
 
-def stress_marker():
-    """RUAccent (optional) -> function(text) -> text with '+' before stressed vowels."""
-    from ruaccent import RUAccent  # pip install ruaccent; API per its README
+def stress_marker(kind: str):
+    """function(text) -> text with stress marks ('+' before the stressed vowel, or a combining acute
+    after it: the tokenizer turns both into '+').
 
-    acc = RUAccent()
-    acc.load(omograph_model_size="turbo", use_dictionary=True)
-    return acc.process_all
+    ruaccent   Russian, RUAccent (pip install ruaccent; API per its README)
+    ukrainian  Ukrainian, ukrainian-word-stress (pip install ukrainian-word-stress; MIT; downloads
+               Stanza models of ~0.5 GB on first use); words it is unsure about stay unmarked
+    """
+    if kind == "ruaccent":
+        from ruaccent import RUAccent
+
+        acc = RUAccent()
+        acc.load(omograph_model_size="turbo", use_dictionary=True)
+        return acc.process_all
+    if kind == "ukrainian":
+        from ukrainian_word_stress import StressSymbol, Stressifier
+
+        stressify = Stressifier(stress_symbol=StressSymbol.CombiningAcuteAccent)
+        return lambda text: stress_to_plus(stressify(text))
+    raise ValueError(f"unknown stress tool '{kind}'")
+
+
+def stress_to_plus(text: str) -> str:
+    """Combining acute after a vowel -> '+' before it (the convention of the manifests)."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFD", text)
+    text = re.sub(r"(\w[\u0300-\u036f]*)\u0301", r"+\1", text)
+    return unicodedata.normalize("NFC", text)
+
+
+def has_stress(text: str) -> bool:
+    return "+" in text or "\u0301" in text
 
 
 def is_valid(key: str, fraction: float) -> bool:
@@ -191,14 +234,31 @@ def main(argv=None) -> int:
     ap.add_argument("--valid-speakers", nargs="*", default=[], help="hold these speakers out entirely")
     ap.add_argument("--valid-by", choices=["utterance", "session"], default="session",
                     help="split unit (session keeps neighbouring utterances together)")
-    ap.add_argument("--stress", choices=["none", "ruaccent"], default="none",
-                    help="add '+' stress marks to transcripts that have none")
+    ap.add_argument("--language", default=None,
+                    help="language code written to every record (ru, uk, ...); default: kept from --format "
+                         "manifest records, else ru")
+    ap.add_argument("--speaker-prefix", default="", help="prepended to speaker names (keeps corpora apart)")
+    ap.add_argument("--stress", choices=["none", "auto", "ruaccent", "ukrainian"], default="none",
+                    help="add stress marks to transcripts that have none (auto: by language: ru -> ruaccent, "
+                         "uk -> ukrainian)")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)
 
     inp, out = Path(args.input), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    add_stress = stress_marker() if args.stress == "ruaccent" else None
+    stressers: dict = {}
+
+    def stress_for(lang: str):
+        kind = args.stress
+        if kind == "auto":
+            from gsd.text.languages import LANGUAGES
+
+            kind = LANGUAGES[lang].stress if lang in LANGUAGES else "none"
+        if kind == "none":
+            return None
+        if kind not in stressers:
+            stressers[kind] = stress_marker(kind)
+        return stressers[kind]
     train, valid = [], []
     stats = {"seen": 0, "no_audio": 0, "short": 0, "long": 0, "empty": 0}
     for item in READERS[args.format](inp, args):
@@ -223,17 +283,22 @@ def main(argv=None) -> int:
         if dur > args.max_duration:
             stats["long"] += 1
             continue
-        if add_stress is not None and "+" not in text:
+        lang = args.language or item.get("language") or "ru"
+        add_stress = stress_for(lang)
+        if add_stress is not None and not has_stress(text):
             text = add_stress(text)
         rec = dict(item) if args.format == "manifest" else {}
         rec.update({"path": str(path), "start": round(start, 4), "duration": round(dur, 4), "transcript": text,
-                    "speaker": str(item.get("speaker", "")), "audio_filepath": str(item.get("audio_filepath") or path),
-                    "session": str(item.get("session") or path.parent.name)})
+                    "speaker": args.speaker_prefix + str(item.get("speaker", "")),
+                    "audio_filepath": str(item.get("audio_filepath") or path),
+                    "session": args.speaker_prefix + str(item.get("session") or path.parent.name),
+                    "language": lang})
         for key in ("group", "is_end", "style"):
             if item.get(key) is not None:
                 rec[key] = item[key]
         unit = rec["session"] if args.valid_by == "session" else rec["audio_filepath"] + str(start)
-        held = rec["speaker"] in args.valid_speakers or is_valid(unit, args.valid_fraction)
+        held = (rec["speaker"] in args.valid_speakers or str(item.get("speaker", "")) in args.valid_speakers
+                or is_valid(unit, args.valid_fraction))
         (valid if held else train).append(rec)
         if args.limit and len(train) + len(valid) >= args.limit:
             break
@@ -242,8 +307,9 @@ def main(argv=None) -> int:
             for r in recs:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
     hours = sum(r["duration"] for r in train) / 3600
+    langs = sorted({r["language"] for r in train + valid})
     print(json.dumps({**stats, "train": len(train), "valid": len(valid), "train_hours": round(hours, 2),
-                      "speakers": len({r['speaker'] for r in train})}, ensure_ascii=False))
+                      "speakers": len({r['speaker'] for r in train}), "languages": langs}, ensure_ascii=False))
     return 0
 
 

@@ -6,6 +6,10 @@
     wav = session.say("Привет! Как *ты* сегодня?")                  # *...* = emphasis
     for chunk in session.say_stream("Длинный текст ..."):          # 80 ms chunks
         play(chunk)
+    session.say("Привіт! Як справи?", language="uk")               # a ru+uk model: same voice, Ukrainian
+
+``language``: a code from ``model.languages``, or ``"auto"``/None — detected from the letters of the
+text (і ї є ґ -> uk, ы э ъ ё -> ru); a session falls back to the language of its previous utterance.
 """
 
 from __future__ import annotations
@@ -89,6 +93,15 @@ class GSDSynthesizer:
     def sample_rate(self) -> int:
         return int(self.backend.sample_rate) if self.backend is not None else 24000
 
+    @property
+    def languages(self) -> tuple:
+        return tuple(self.model.languages)
+
+    def resolve_language(self, text: str, language: Optional[str] = None, fallback: Optional[str] = None) -> str:
+        from gsd.text.languages import resolve_language
+
+        return resolve_language(self.model.languages, language, text, fallback)
+
     # -- inputs ---------------------------------------------------------------------------------
     def text_batch(self, texts: Sequence[str]) -> dict:
         encoded = [self.tok.encode(t) for t in texts]
@@ -160,8 +173,10 @@ class GSDSynthesizer:
         flow_steps: Optional[int] = None,
         lookahead: Optional[int] = -1,
         seed: Optional[int] = None,
+        language: Optional[str] = None,
     ) -> tuple[GenerationState, dict]:
         var = Variation.parse(variation)
+        lang = self.resolve_language(text, language)
         batch = self.text_batch([text])
         gen = None
         if seed is not None:
@@ -188,7 +203,9 @@ class GSDSynthesizer:
             state_noise_scale=self.model.cfg.state.infer_noise * var.state,
             lookahead=lookahead,
             generator=gen,
+            lang_ids=self.model.language_ids(lang, 1),
         )
+        gs.extra["language"] = lang
         return gs, batch
 
     @torch.no_grad()
@@ -297,10 +314,12 @@ class SpeechSession:
         continuity: bool = True,
         use_memory: bool = True,
         seed: Optional[int] = None,
+        language: Optional[str] = None,
     ):
         self.synth = synth
         self.model = synth.model
         self.voice = voice
+        self.language = language  # None/"auto": per utterance from the text, else the previous one
         self.variation = Variation.parse(variation)
         self.continuity = continuity
         self.use_memory = use_memory
@@ -316,6 +335,7 @@ class SpeechSession:
         self.state: Optional[torch.Tensor] = None
         self.bank = MemoryBank(cfg.memory_max_utts)
         self.history: list[str] = []
+        self.last_language: Optional[str] = None
 
     def set_state(self, **targets: float) -> None:
         self.steer.update(targets)
@@ -337,8 +357,9 @@ class SpeechSession:
                 var = replace(var, utt=var.utt * (1 + 0.25 * repeats), word=var.word * (1 + 0.25 * repeats))
         return var
 
-    def _kwargs(self, text: str) -> dict:
+    def _kwargs(self, text: str, language: Optional[str] = None) -> dict:
         return dict(
+            language=self.synth.resolve_language(text, language or self.language, self.last_language),
             voice=self.voice,
             variation=self._variation_for(text),
             z={"conv": self.z_conv},
@@ -350,12 +371,13 @@ class SpeechSession:
     def _finish(self, text: str, latents: Optional[torch.Tensor], gs: GenerationState) -> None:
         self.state = gs.s.detach()
         self.history.append(text)
+        self.last_language = gs.extra.get("language", self.last_language)
         if self.use_memory and latents is not None and latents.shape[1] > 0:
             self.bank.add(self.model.compress_utterance(latents, role=SELF))
 
     @torch.no_grad()
     def say_latents(self, text: str, **kwargs) -> torch.Tensor:
-        args = self._kwargs(text)
+        args = self._kwargs(text, kwargs.pop("language", None))
         args.update(kwargs)
         latents, gs = self.synth.generate_latents(text, **args)
         self._finish(text, latents, gs)
@@ -367,7 +389,7 @@ class SpeechSession:
 
     @torch.no_grad()
     def say_stream(self, text: str, **kwargs) -> Iterator[np.ndarray]:
-        args = self._kwargs(text)
+        args = self._kwargs(text, kwargs.pop("language", None))
         args.update(kwargs)
         frames: list[torch.Tensor] = []
         final: dict = {}

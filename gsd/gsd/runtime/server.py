@@ -4,6 +4,7 @@ Any language (Go, Rust, JS, C#, Swift...) can drive a GSD voice with a socket. O
 responses stream back as lines:
 
     -> {"id": 1, "cmd": "speak", "text": "Привет!", "voice": "Nova", "variation": "natural"}
+       optional: "language": "uk" | "ru" | "auto" (default: the voice's language, else from the text)
     <- {"id": 1, "audio": "<base64 PCM16 mono>", "sample_rate": 24000, "frame": 0}
     <- ... one line per 80 ms ...
     <- {"id": 1, "done": true, "frames": 23}
@@ -64,6 +65,8 @@ class VoiceServer:
             kwargs = {}
             if "variation" in req:
                 kwargs["variation"] = req["variation"]
+            if req.get("language"):
+                kwargs["language"] = req["language"]
             async with self.lock:
                 frame = 0
                 sr = voice.synth.sample_rate

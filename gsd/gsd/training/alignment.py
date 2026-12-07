@@ -5,9 +5,10 @@ Produces the same ``words`` field as Pocket TTS ``align_data.py``:
 ``null`` start/end when a word could not be aligned).
 
 Backends:
-- ``Wav2Vec2Aligner``: any character-level wav2vec2 CTC model from Hugging Face. For Russian use a
-  Cyrillic one (e.g. ``jonatasgrosman/wav2vec2-large-xlsr-53-russian``); an English model plus
-  ``translit=True`` also works roughly. The Viterbi search is our own (no torchaudio dependency).
+- ``Wav2Vec2Aligner``: any character-level CTC model from Hugging Face (wav2vec2, XLS-R, w2v-BERT 2.0 —
+  loaded with ``AutoModelForCTC``). Russian: ``jonatasgrosman/wav2vec2-large-xlsr-53-russian``;
+  Ukrainian: ``Yehor/w2v-bert-uk-v2.1`` (defaults per language in ``gsd/text/languages.py``); an
+  English model plus ``translit=True`` also works roughly. The Viterbi search is our own (no torchaudio).
 - ``proportional_alignment``: fallback without any model — words spread over the voiced region in
   proportion to their length. Good enough to start, replace later.
 """
@@ -28,8 +29,17 @@ RU_TO_LAT = {
 }  # fmt: skip
 
 
-def translit(word: str) -> str:
-    return "".join(RU_TO_LAT.get(ch, ch) for ch in word)
+UK_TO_LAT = {
+    **RU_TO_LAT, "г": "h", "ґ": "g", "е": "e", "є": "ye", "и": "y", "і": "i", "ї": "yi", "й": "y",
+    "щ": "shch", "'": "",
+}  # fmt: skip
+TRANSLIT = {"ru": RU_TO_LAT, "uk": UK_TO_LAT}
+APOSTROPHES = ("'", "\u2019", "\u02bc")
+
+
+def translit(word: str, language: str = "ru") -> str:
+    table = TRANSLIT.get(language, RU_TO_LAT)
+    return "".join(table.get(ch, ch) for ch in word)
 
 
 def split_words(transcript: str) -> list[str]:
@@ -110,32 +120,62 @@ def words_from_char_alignment(
 
 
 class Wav2Vec2Aligner:
-    def __init__(self, model_name: str = "jonatasgrosman/wav2vec2-large-xlsr-53-russian", device: str = "cpu", translit_words: bool = False):
+    def __init__(
+        self,
+        model_name: str = "jonatasgrosman/wav2vec2-large-xlsr-53-russian",
+        device: str = "cpu",
+        translit_words: bool = False,
+        language: str = "ru",
+    ):
         import torch
-        from transformers import AutoProcessor, Wav2Vec2ForCTC
+        from transformers import AutoModelForCTC
 
         self.torch = torch
-        self.processor = AutoProcessor.from_pretrained(model_name)
-        self.model = Wav2Vec2ForCTC.from_pretrained(model_name).to(device).eval()
+        self.feature_extractor, self.tokenizer = self._load_processor(model_name)
+        self.model = AutoModelForCTC.from_pretrained(model_name).to(device).eval()
         self.device = device
-        self.vocab = self.processor.tokenizer.get_vocab()
+        self.vocab = self.tokenizer.get_vocab()
         self.lower_vocab = {k.lower(): v for k, v in self.vocab.items()}
-        self.blank = self.processor.tokenizer.pad_token_id or 0
+        self.blank = self.tokenizer.pad_token_id or 0
         self.sep = self.vocab.get("|")
+        self.apostrophe = next((a for a in APOSTROPHES if a in self.vocab), None)
         self.translit = translit_words
-        self.sample_rate = 16000
+        self.language = language
+        self.sample_rate = int(getattr(self.feature_extractor, "sampling_rate", 16000) or 16000)
+
+    @staticmethod
+    def _load_processor(model_name: str):
+        """(feature extractor, tokenizer): wav2vec2 ships a Wav2Vec2Processor, w2v-BERT a
+        Wav2Vec2BertProcessor (input_features instead of input_values); some repos only the parts."""
+        try:
+            from transformers import AutoProcessor
+
+            proc = AutoProcessor.from_pretrained(model_name)
+            if hasattr(proc, "feature_extractor") and hasattr(proc, "tokenizer"):
+                return proc.feature_extractor, proc.tokenizer
+        except Exception:  # fall back to loading the two parts separately
+            pass
+        from transformers import AutoFeatureExtractor, AutoTokenizer
+
+        return AutoFeatureExtractor.from_pretrained(model_name), AutoTokenizer.from_pretrained(model_name)
 
     def emissions(self, wav: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
         from gsd.audio import resample
 
         if sample_rate != self.sample_rate:
             wav = resample(wav, sample_rate, self.sample_rate)
-        inputs = self.processor(wav, sampling_rate=self.sample_rate, return_tensors="pt")
+        inputs = self.feature_extractor(wav, sampling_rate=self.sample_rate, return_tensors="pt")
+        feed = {k: v.to(self.device) for k, v in inputs.items() if k in ("input_values", "input_features", "attention_mask")}
         with self.torch.no_grad():
-            logits = self.model(inputs.input_values.to(self.device)).logits[0]
+            logits = self.model(**feed).logits[0]
         lp = self.torch.log_softmax(logits.float(), dim=-1).cpu().numpy()
         frame_rate = lp.shape[0] / (len(wav) / self.sample_rate)
         return lp, frame_rate
+
+    def char_id(self, ch: str) -> Optional[int]:
+        if ch in APOSTROPHES:
+            ch = self.apostrophe or ch
+        return self.vocab.get(ch, self.lower_vocab.get(ch))
 
     def align(self, wav: np.ndarray, sample_rate: int, transcript: str) -> list[dict]:
         words = split_words(transcript)
@@ -147,8 +187,8 @@ class Wav2Vec2Aligner:
             if w > 0 and self.sep is not None:
                 targets.append(self.sep)
                 char_word.append(-1)
-            for ch in (translit(word) if self.translit else word):
-                tid = self.vocab.get(ch, self.lower_vocab.get(ch))
+            for ch in (translit(word, self.language) if self.translit else word):
+                tid = self.char_id(ch)
                 if tid is not None:
                     targets.append(tid)
                     char_word.append(w)

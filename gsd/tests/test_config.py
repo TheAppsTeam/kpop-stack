@@ -24,7 +24,7 @@ def test_overrides_and_types(tmp_path):
     assert isinstance(cfg.train.lr, float) and cfg.model.text.lookahead == 4
 
 
-@pytest.mark.parametrize("name", ["tiny", "small", "base", "live", "duplex", "codec"])
+@pytest.mark.parametrize("name", ["tiny", "small", "small_ru_uk", "base", "live", "duplex", "codec"])
 def test_shipped_configs_load(name):
     from pathlib import Path
 

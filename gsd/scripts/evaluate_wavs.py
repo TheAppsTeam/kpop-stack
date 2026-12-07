@@ -14,6 +14,10 @@ Used to compare Track A (Pocket TTS) and GSD on the same texts with the same ASR
 
 File names: ``<line>_<rendition>.wav`` or ``<line>.wav``, where <line> is the 0-based line of --texts
 (zero padding allowed) — the naming of ``synthesize.py --renditions`` and ``pocket_track_a.py generate``.
+
+Language of each text: ``languages.txt`` next to --texts (written by evaluate_gsd.py), else
+``--language`` (``auto``: from the letters of the text, ``--default-language`` when it does not tell).
+``--asr auto`` then picks the recogniser per language (ru: GigaAM, uk: Whisper large-v3).
 """
 
 from __future__ import annotations
@@ -51,7 +55,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--wavs", required=True, help="folder with <line>_<rendition>.wav")
     ap.add_argument("--texts", required=True, help="one text per line (e.g. texts.txt from evaluate_gsd.py)")
-    ap.add_argument("--asr", default=None, help="hf:<model> | gigaam:<variant>")
+    ap.add_argument("--asr", default=None, help="hf:<model> | gigaam:<variant> | auto | ru=<spec>,uk=<spec>")
+    ap.add_argument("--language", default="auto", help="language of the texts: ru | uk | auto")
+    ap.add_argument("--default-language", default="ru", help="for --language auto when the letters do not tell")
     ap.add_argument("--codec", default=None, help="pocket:<lang|config> | gsd:<ckpt>: latent variability, identity")
     ap.add_argument("--latent-stats", default=None, help="latent statistics json/glob (as data.latent_stats)")
     ap.add_argument("--speaker-encoder", default=None, help="latent_spk checkpoint (needs --codec, --latent-stats)")
@@ -64,6 +70,17 @@ def main(argv=None) -> int:
     device = pick_device(args.device)
     with open(args.texts, encoding="utf-8") as f:
         texts = [line.rstrip("\n") for line in f]
+    from gsd.text.languages import detect_language
+
+    lang_file = Path(args.texts).with_name("languages.txt")
+    if args.language == "auto" and lang_file.exists():
+        with open(lang_file, encoding="utf-8") as f:
+            languages = [line.strip() or args.default_language for line in f]
+        languages += [args.default_language] * (len(texts) - len(languages))
+    elif args.language == "auto":
+        languages = [detect_language(t) or args.default_language for t in texts]
+    else:
+        languages = [args.language] * len(texts)
     files: dict[int, list[Path]] = defaultdict(list)
     for fn in sorted(Path(args.wavs).glob("*.wav")):
         m = NAME.match(fn.stem)
@@ -74,9 +91,9 @@ def main(argv=None) -> int:
 
     asr = None
     if args.asr:
-        from gsd.evaluation.asr import build_asr
+        from gsd.evaluation.asr import ASRPool
 
-        asr = build_asr(args.asr, device=device)
+        asr = ASRPool(args.asr, device=device)
     backend = normalizer = spk = None
     if args.codec:
         from gsd.codec.backends import build_backend
@@ -122,12 +139,13 @@ def main(argv=None) -> int:
             contours.append(pros["logf0"][v] - pros["logf0"][v].mean() if v.sum() > 5 else pros["logf0"][:0])
             f0_rows.append(f0_statistics(pros["logf0"], pros["vuv"]))
             if asr is not None:
-                hyps.append(asr(wav, sr))
+                hyps.append(asr(wav, sr, languages[i]))
             if backend is not None:
                 lats.append(latents(wav))
                 if spk is not None:
                     embs.append(embedding(lats[-1]))
-        row: dict = {"line": i, "text": text, "files": len(files[i]), "dur_s": [round(d, 2) for d in durs],
+        row: dict = {"line": i, "text": text, "language": languages[i], "files": len(files[i]),
+                     "dur_s": [round(d, 2) for d in durs],
                      "duration_cv": duration_cv(durs)}
         row["f0_variability"] = pairwise_variability([c[: clip * 4] for c in contours if len(c)])
         row["f0"] = {k: nanmean([f[k] for f in f0_rows]) for k in f0_rows[0]}
@@ -154,6 +172,13 @@ def main(argv=None) -> int:
         "cer": nanmean([r.get("cer") for r in per_text]),
         "speaker_sim": nanmean([r.get("speaker_sim") for r in per_text]),
     }
+    langs = sorted({r["language"] for r in per_text})
+    if len(langs) > 1:
+        for lang in langs:
+            rows = [r for r in per_text if r["language"] == lang]
+            summary[f"texts[{lang}]"] = len(rows)
+            for key in ("wer", "cer", "speaker_sim", "duration_cv", "latent_variability"):
+                summary[f"{key}[{lang}]"] = nanmean([r.get(key) for r in rows])
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     with open(out / "report.json", "w", encoding="utf-8") as f:

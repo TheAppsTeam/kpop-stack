@@ -2,7 +2,12 @@
 """Word alignment for a manifest: adds ``words: [{"word", "start", "end"}]`` (seconds, utterance-relative).
 
     python scripts/align.py data/ru/train.jsonl data/ru/train_aligned.jsonl --device cuda
+    python scripts/align.py data/uk/train.jsonl data/uk/train_aligned.jsonl --language uk   # w2v-BERT uk
     python scripts/align.py in.jsonl out.jsonl --aligner proportional      # no model, rough
+
+The CTC model is chosen per record language (``language`` field, else ``--language``) from
+``gsd/text/languages.py`` (ru: jonatasgrosman/wav2vec2-large-xlsr-53-russian, uk: Yehor/w2v-bert-uk-v2.1);
+``--model`` forces one model for everything.
 
 Same output format as Pocket TTS ``training/scripts/align_data.py`` (whose default model is English:
 for Russian pass a Cyrillic CTC model there too). Records that already have ``words`` are copied.
@@ -32,7 +37,8 @@ def main(argv=None) -> int:
     ap.add_argument("manifest")
     ap.add_argument("output")
     ap.add_argument("--aligner", choices=["wav2vec2", "proportional"], default="wav2vec2")
-    ap.add_argument("--model", default="jonatasgrosman/wav2vec2-large-xlsr-53-russian")
+    ap.add_argument("--model", default=None, help="CTC model for all records (default: per language)")
+    ap.add_argument("--language", default="ru", help="language of records without a 'language' field")
     ap.add_argument("--translit", action="store_true", help="for Latin-alphabet CTC models")
     ap.add_argument("--fallback", choices=["proportional", "none"], default="proportional",
                     help="what to do when CTC alignment fails")
@@ -52,11 +58,21 @@ def main(argv=None) -> int:
         done = {key_of(r) for r in read_jsonl(out)}
     elif out.exists():
         out.unlink()
-    aligner = None
-    if args.aligner == "wav2vec2":
+    aligners: dict = {}
+
+    def aligner_for(lang: str):
+        """One CTC model per language (loaded on first use)."""
+        if args.aligner != "wav2vec2":
+            return None
+        from gsd.text.languages import info
         from gsd.training.alignment import Wav2Vec2Aligner
 
-        aligner = Wav2Vec2Aligner(args.model, device=pick_device(args.device), translit_words=args.translit)
+        name = args.model or info(lang).aligner
+        if (name, lang) not in aligners:
+            print(f"\n[{lang}] aligner {name}", flush=True)
+            aligners[(name, lang)] = Wav2Vec2Aligner(name, device=pick_device(args.device),
+                                                     translit_words=args.translit, language=lang)
+        return aligners[(name, lang)]
     counts = {"ctc": 0, "proportional": 0, "kept": 0, "failed": 0, "skipped": 0}
     shard = parse_shard(args.shard)
     todo = list(iter_shard(records, shard))
@@ -70,6 +86,7 @@ def main(argv=None) -> int:
                 counts["kept"] += 1
             else:
                 words = split_words(r.get("transcript", ""))
+                aligner = aligner_for(str(r.get("language") or args.language))
                 sr = aligner.sample_rate if aligner is not None else 16000
                 try:
                     wav = read_segment(r, src.parent, sr)

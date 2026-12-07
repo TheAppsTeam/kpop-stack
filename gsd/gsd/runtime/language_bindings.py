@@ -14,9 +14,11 @@ GSD voices are declared, not configured::
         reference: "nova_ref.wav";     # recordings to build the DNA from if the file does not exist
         model: "runs/gsd/latest.pt";
         codec: "pocket:english";       # Mimi-VAE of Pocket TTS: encodes any language
+        language: auto;                # ru | uk | auto (from the letters of the text) — a ru+uk model
     }
 
     Nova.speak("Привет! Я *Нова*.", output: "hello.wav");
+    Nova.speak("Привіт! Я *Нова*.", language: uk);
     Nova.converse(input: microphone, output: speaker, interruption: natural, state: persistent);
 
 Grammar (EBNF)::
@@ -76,6 +78,8 @@ class VoiceSpec:
     flow_steps: Optional[int] = None
 
     def validate(self) -> "VoiceSpec":
+        if self.language is not None and not re.fullmatch(r"auto|[a-z]{2,3}", str(self.language)):
+            raise ValueError(f"voice {self.name}: 'language: {self.language}' must be 'auto' or a code like ru, uk")
         for key, allowed in ALLOWED.items():
             value = getattr(self, key)
             values = value if isinstance(value, tuple) else (value,)
@@ -309,6 +313,7 @@ class Voice:
                 continuity=self.spec.continuity == "continuous",
                 use_memory="acoustic" in self.spec.context,
                 seed=self.spec.seed,
+                language=self.spec.language,
             )
         return self._session
 

@@ -2,7 +2,8 @@
 
 Every experiment is described by one YAML file (see ``configs/``) that maps onto
 :class:`GSDConfig`. Unknown keys raise an error, so typos never silently fall back to defaults.
-Dotted overrides (``model.d_model=768``) can be applied on the command line.
+Dotted overrides (``model.d_model=768``) can be applied on the command line. ``extends: other.yaml``
+(path relative to the file) takes another config as the base and changes only what is listed.
 """
 
 from __future__ import annotations
@@ -116,6 +117,10 @@ class ModelConfig:
     duplex: bool = False
     vap_bins_s: tuple[float, ...] = (0.2, 0.4, 0.6, 0.8)
     use_breath: bool = True
+    # language codes the model speaks (gsd/text/languages.py); with more than one, a learned language
+    # embedding conditions the text encoder and the global condition. Append new languages at the end
+    # (the index is the embedding row), e.g. [ru, uk].
+    languages: tuple[str, ...] = ("ru",)
     input_noise: float = 0.0  # std of Gaussian noise on previous-frame inputs in training (CALM-style robustness)
     text_dropout: float = 0.1  # conditioning dropout for classifier-free guidance
     voice_dropout: float = 0.1
@@ -179,6 +184,11 @@ class DataConfig:
     use_context: bool = True
     group_batches: bool = False  # pack repeated renditions of the same text (for MMD)
     group_size: int = 4
+    default_language: str = ""  # language of records without a "language" field ("" = model.languages[0])
+    # balance languages in training: the share of a language in the batches is proportional to
+    # hours**alpha (1 = as in the data, 0.5 = flattened, 0 = equal); done by repeating the smaller ones
+    language_sampling_alpha: float = 1.0
+    max_language_repeat: int = 50  # cap on the repetition factor of a small language
 
 
 @dataclass
@@ -264,11 +274,30 @@ def config_to_dict(cfg: Any) -> dict:
     return convert(cfg)
 
 
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for key, value in over.items():
+        out[key] = _deep_merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
+def read_config_dict(path: Union[str, Path], _seen: Optional[set] = None) -> dict:
+    """YAML of a config with its ``extends`` chain resolved (the child wins, nested sections merge)."""
+    path = Path(path)
+    seen = set(_seen or ())
+    if path.resolve() in seen:
+        raise ValueError(f"Config inheritance loop at {path}")
+    seen.add(path.resolve())
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    parent = data.pop("extends", None)
+    if parent:
+        data = _deep_merge(read_config_dict(path.parent / parent, seen), data)
+    return data
+
+
 def load_config(path: Optional[Union[str, Path]] = None, overrides: Sequence[str] = ()) -> GSDConfig:
-    data: dict = {}
-    if path is not None:
-        with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+    data: dict = read_config_dict(path) if path is not None else {}
     apply_overrides(data, overrides)
     return config_from_dict(data)
 

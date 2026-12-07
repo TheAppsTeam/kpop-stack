@@ -9,6 +9,11 @@ spread of your delivery rather than one "correct" version.
     python scripts/record_voice.py --speaker me --out data/own --session s01     # record in the terminal
     python scripts/record_voice.py --speaker me --out data/own --import-dir takes/  # files recorded elsewhere,
                                                                   # named <prompt_id>__<style>__<take>.wav
+    python scripts/record_voice.py --speaker me --prompts prompts/uk_phonetic.txt --out data/own_uk  # Ukrainian
+
+The language of a prompt file comes from its name (``uk_phonetic.txt`` -> uk, ``ru_...`` -> ru) unless
+``--language`` is given; every take carries it in the manifest (``"language": "uk"``). Record both
+languages with the same ``--speaker``: one Voice DNA, two languages.
 
 Controls while recording: Enter = start/stop, then Enter = keep, r = redo, p = play back,
 s = skip, q = quit (progress is kept; run again to continue). Needs ``pip install sounddevice``.
@@ -32,14 +37,21 @@ from _common import ROOT
 from gsd.audio import load_audio, save_audio
 
 DEFAULT_PROMPTS = [ROOT / "prompts" / "ru_phonetic.txt"]
+KNOWN_LANGUAGES = ("ru", "uk", "en")
 DEFAULT_MATRIX = ROOT / "prompts" / "variation_matrix.yaml"
 CHARS_PER_SECOND = 14.0  # rough reading speed for Russian, to estimate durations
 
 
-def load_prompts(files: list[Path]) -> list[dict]:
+def file_language(fn: Path, default: str = "ru") -> str:
+    prefix = Path(fn).stem.split("_")[0].lower()
+    return prefix if prefix in KNOWN_LANGUAGES else default
+
+
+def load_prompts(files: list[Path], language: str | None = None) -> list[dict]:
     """Lines of the prompt files; '#' starts a comment, '## <category>' sets the category of what follows."""
     prompts = []
     for fn in files:
+        lang = language or file_language(fn)
         category = "general"
         for n, line in enumerate(Path(fn).read_text(encoding="utf-8").splitlines()):
             s = line.strip()
@@ -48,7 +60,7 @@ def load_prompts(files: list[Path]) -> list[dict]:
                 continue
             if not s or s.startswith("#"):
                 continue
-            prompts.append({"id": f"{Path(fn).stem}_{n:04d}", "text": s, "category": category})
+            prompts.append({"id": f"{Path(fn).stem}_{n:04d}", "text": s, "category": category, "language": lang})
     return prompts
 
 
@@ -68,7 +80,8 @@ def plan(prompts: list[dict], matrix: dict) -> list[dict]:
                 continue
             for take in range(int(spec.get("takes", 1))):
                 items.append({"prompt_id": p["id"], "style": style, "take": take, "text": p["text"],
-                              "category": p["category"], "hint": spec.get("hint", "")})
+                              "category": p["category"], "hint": spec.get("hint", ""),
+                              "language": p.get("language", "ru")})
     return items
 
 
@@ -131,7 +144,8 @@ def record_entry(path: Path, item: dict, speaker: str, session: str, duration: f
     return {"path": str(path.resolve()), "start": 0.0, "duration": round(duration, 3),
             "transcript": spoken_text(item["text"], item["style"]), "speaker": speaker,
             "audio_filepath": str(path.resolve()), "session": f"{speaker}/{session}",
-            "group": item["prompt_id"], "style": item["style"], "take": item["take"], "is_end": True}
+            "group": item["prompt_id"], "style": item["style"], "take": item["take"], "is_end": True,
+            "language": item.get("language", "ru")}
 
 
 def main(argv=None) -> int:
@@ -145,12 +159,13 @@ def main(argv=None) -> int:
     ap.add_argument("--import-dir", default=None)
     ap.add_argument("--styles", nargs="*", default=None, help="record only these styles")
     ap.add_argument("--input-device", default=None, help="sounddevice input device (index or name)")
+    ap.add_argument("--language", default=None, help="language of the prompts (default: from the file name)")
     args = ap.parse_args(argv)
 
     with open(args.matrix, encoding="utf-8") as f:
         matrix = yaml.safe_load(f)
     sr = int(matrix.get("sample_rate", 48000))
-    items = plan(load_prompts([Path(p) for p in args.prompts]), matrix)
+    items = plan(load_prompts([Path(p) for p in args.prompts], args.language), matrix)
     if args.styles:
         items = [it for it in items if it["style"] in args.styles]
     out = Path(args.out)
@@ -159,7 +174,7 @@ def main(argv=None) -> int:
 
     if args.plan:
         with open(out / "plan.csv", "w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["prompt_id", "style", "take", "category", "text", "hint"])
+            w = csv.DictWriter(f, fieldnames=["prompt_id", "style", "take", "category", "text", "hint", "language"])
             w.writeheader()
             for it in items:
                 w.writerow({k: it[k] for k in w.fieldnames})

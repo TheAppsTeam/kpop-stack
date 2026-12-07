@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""Registry of speech datasets for GSD (Russian first) + download helper.
+"""Registry of speech datasets for GSD (Russian and Ukrainian) + download helper.
 
     python scripts/data_registry.py list [--markdown]
     python scripts/data_registry.py info balalaika
     python scripts/data_registry.py download balalaika --out data/raw [--include "*.parquet"] [--lang-filter ru]
+    python scripts/data_registry.py list --language uk
 
 Licences below were checked during planning (December 2026) on the dataset cards / papers; entries
 marked ``verified=False`` must be checked by you on the linked page before use. Everything here is
@@ -124,14 +125,80 @@ DATASETS: list[DatasetInfo] = [
         ["https://github.com/kyutai-labs/pocket-tts/tree/main/training"],
         {"kind": "manual", "how": "В репозитории pocket-tts: python -m training.scripts.prepare_data --hours 200"},
     ),
+    # -- Ukrainian ----------------------------------------------------------------------------------
     DatasetInfo(
-        "own_voice", "Собственные записи", "ru", "цель 3–10 ч (минимум 1 ч)", "ваши данные", True,
-        "Voice DNA, повторы одного текста (распределение вариативности), дыхание, стили",
-        [], {"kind": "manual", "how": "python scripts/record_voice.py --speaker me --out data/own"},
+        "lada", "Ukrainian TTS: Lada", "uk", "≈10.6 ч принятых записей (+≈1 ч отбракованных), один женский голос, студия",
+        "Apache 2.0 (карточка HF; архив также на Zenodo 7396774)", True,
+        "Основной украинский TTS-корпус: чистое чтение, отладка украинской ветки, Track A для uk",
+        ["https://huggingface.co/datasets/Yehor/ukrainian-tts-lada", "https://zenodo.org/records/7396774",
+         "https://github.com/egorsmkv/ukrainian-tts-datasets"],
+        {"kind": "hf", "repo": "Yehor/ukrainian-tts-lada"},
     ),
     DatasetInfo(
-        "own_dialogs", "Собственные диалоги (два микрофона)", "ru", "цель 5–20 ч", "ваши данные (+ согласие собеседника)", True,
-        "Full-Duplex на русском: перебивания, поддакивания, паузы, перекрытия",
+        "mykyta", "Ukrainian TTS: Mykyta", "uk", "1–10 тыс. фраз, один мужской голос",
+        "Apache 2.0 (карточка HF)", True,
+        "Второй студийный украинский голос (мужской): разнообразие тембров",
+        ["https://huggingface.co/datasets/Yehor/ukrainian-tts-mykyta",
+         "https://huggingface.co/datasets/speech-uk/opentts-mykyta"],
+        {"kind": "hf", "repo": "Yehor/ukrainian-tts-mykyta"},
+    ),
+    DatasetInfo(
+        "opentts_uk", "OpenTTS-UK (несколько голосов: kateryna, lada, ...)", "uk", "несколько голосов; объём проверить",
+        "на HF не указана; репозиторий egorsmkv/ukrainian-tts-datasets указывает Apache 2.0 — проверить", False,
+        "Дополнительные украинские голоса для Voice DNA",
+        ["https://huggingface.co/datasets/Yehor/opentts-uk", "https://github.com/egorsmkv/ukrainian-tts-datasets"],
+        {"kind": "hf", "repo": "Yehor/opentts-uk"},
+    ),
+    DatasetInfo(
+        "mailabs_uk", "M-AILABS Speech Dataset: Ukrainian", "uk", "≈83 ч, 34 189 фраз, 6 дикторов (5 женских, 1 мужской), аудиокниги",
+        "«M-AILABS License» — прочитать текст; украинское аудио предоставлено Nash Format и Gwara Media "
+        "«только для машинного обучения»", False,
+        "Длинное чтение книг: дыхание, continuity, Speech Memory; многодикторный претрейн uk",
+        ["https://www.caito.de/2019/01/03/the-m-ailabs-speech-dataset/",
+         "https://mfa-models.readthedocs.io/en/latest/corpus/M-AILABS%20Speech%20Dataset%20(Ukrainian).html"],
+        {"kind": "manual", "how": "Архив uk_UK.tgz со страницы M-AILABS (ссылка caito.de/data/Training/stt_tts/uk_UK.tgz; "
+         "доступность проверить); затем prepare_manifest.py --format ljspeech --input <распакованная папка>/by_book "
+         "--language uk --speaker-prefix mailabs_."},
+    ),
+    DatasetInfo(
+        "openstt_uk", "Open STT Ukrainian (speech-uk)", "uk", "100 тыс.–1 млн фраз (несколько доменов, в т.ч. VOA)",
+        "CC BY 4.0 (карточка HF)", True,
+        "Большой ASR-корпус: латентный распознаватель и спикер-энкодер для uk; TTS — только после чистки",
+        ["https://huggingface.co/datasets/Yehor/openstt-uk"],
+        {"kind": "hf", "repo": "Yehor/openstt-uk"},
+    ),
+    DatasetInfo(
+        "common_voice_uk", "Mozilla Common Voice (uk)", "uk", "зависит от версии; много дикторов, короткие фразы",
+        "CC0; загрузка через Mozilla Data Collective", True,
+        "Много голосов: Voice DNA, спикер-энкодер, zero-shot на украинском",
+        ["https://commonvoice.mozilla.org/uk/datasets"],
+        {"kind": "manual", "how": "Mozilla Data Collective: сегмент uk; затем prepare_manifest.py --format tsv "
+         "--audio-dir clips --text-column sentence --speaker-column client_id --language uk."},
+    ),
+    DatasetInfo(
+        "fleurs_uk", "FLEURS (uk_ua)", "uk", "≈12 ч чтения предложений из Википедии на язык, несколько дикторов",
+        "CC BY 4.0", True,
+        "Тестовый набор: WER/CER и сходство голоса на украинском (не для обучения)",
+        ["https://huggingface.co/datasets/google/fleurs"],
+        {"kind": "hf", "repo": "google/fleurs", "lang_filter": "uk_ua"},
+    ),
+    DatasetInfo(
+        "yodas2_uk", "YODAS2 (украинская часть)", "uk", "длинные записи 24 кГц; объём uk не проверен",
+        "CC BY 3.0 (только видео YouTube с CC-лицензией)", True,
+        "Спонтанная и диалоговая украинская просодия; субтитры частично автоматические",
+        ["https://huggingface.co/datasets/espnet/yodas2", "https://arxiv.org/abs/2406.00899"],
+        {"kind": "hf", "repo": "espnet/yodas2", "lang_filter": "uk"},
+    ),
+    # -- own -----------------------------------------------------------------------------------------
+    DatasetInfo(
+        "own_voice", "Собственные записи", "ru, uk", "цель 3–10 ч на язык (минимум 1 ч)", "ваши данные", True,
+        "Voice DNA, повторы одного текста (распределение вариативности), дыхание, стили; один голос на двух языках",
+        [], {"kind": "manual", "how": "python scripts/record_voice.py --speaker me --out data/own "
+             "(украинский: --prompts prompts/uk_phonetic.txt --language uk --out data/own_uk)"},
+    ),
+    DatasetInfo(
+        "own_dialogs", "Собственные диалоги (два микрофона)", "ru, uk", "цель 5–20 ч", "ваши данные (+ согласие собеседника)", True,
+        "Full-Duplex: перебивания, поддакивания, паузы, перекрытия (в т.ч. смешанные ru/uk разговоры)",
         [], {"kind": "manual", "how": "Записать стерео (канал на человека) и выполнить scripts/prepare_dialogs.py"},
     ),
 ]
@@ -139,16 +206,21 @@ DATASETS: list[DatasetInfo] = [
 BY_NAME = {d.name: d for d in DATASETS}
 
 
-def print_table(markdown: bool = False) -> None:
+def _speaks(d: DatasetInfo, language: str | None) -> bool:
+    return language is None or language in [x.strip() for x in re.split(r"[,(]", d.language)]
+
+
+def print_table(markdown: bool = False, language: str | None = None) -> None:
+    rows = [d for d in DATASETS if _speaks(d, language)]
     if markdown:
         print("| Датасет | Язык | Объём | Лицензия | Роль | Ссылки |")
         print("|---|---|---|---|---|---|")
-        for d in DATASETS:
+        for d in rows:
             lic = d.license + ("" if d.verified else " ⚠️")
             links = ", ".join(f"[{i + 1}]({u})" for i, u in enumerate(d.links)) or "—"
             print(f"| {d.title} | {d.language} | {d.size} | {lic} | {d.role} | {links} |")
         return
-    for d in DATASETS:
+    for d in rows:
         flag = "" if d.verified else "  [лицензию проверить]"
         print(f"{d.name:20s} {d.language:6s} {d.title}{flag}\n{'':27s}{d.size}\n{'':27s}{d.license}")
 
@@ -202,6 +274,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list")
     p.add_argument("--markdown", action="store_true")
+    p.add_argument("--language", default=None, help="only datasets of this language (ru, uk, en)")
     p = sub.add_parser("info")
     p.add_argument("name", choices=sorted(BY_NAME))
     p = sub.add_parser("download")
@@ -212,7 +285,7 @@ def main(argv=None) -> int:
     p.add_argument("--revision", default=None)
     args = ap.parse_args(argv)
     if args.cmd == "list":
-        print_table(args.markdown)
+        print_table(args.markdown, args.language)
     elif args.cmd == "info":
         print_info(BY_NAME[args.name])
     else:

@@ -1,0 +1,21 @@
+# GSD-S, bilingual: Russian + Ukrainian in one model — one voice (Voice DNA) speaks both languages.
+# Everything else is configs/small.yaml. The language is a learned condition (gsd/text/languages.py):
+# the same letters sound different in ru and uk (и, г, е, о), so the model is told which one it reads.
+#
+# Two ways to train (docs/03_DATA.md, «Украинский язык»):
+#   from scratch on both:  python scripts/train.py --config configs/small_ru_uk.yaml
+#   after the Russian one: python scripts/train.py --config configs/small_ru_uk.yaml \
+#                              train.init_from=runs/gsd_small_ru/latest.pt train.warmup_steps=500
+#   (the language embeddings start at zero, so the warm-started model begins as the Russian one; the
+#    four Ukrainian letters get new rows of the text embedding)
+extends: small.yaml
+model:
+  languages: [ru, uk]            # order matters: the index is the embedding row; append new ones at the end
+data:
+  # every corpus in its own folder; Ukrainian ones under data/uk/<corpus>/ (lada, mykyta, mailabs, own...)
+  train_manifest: data/ru/gsd/train_gsd*.jsonl,data/uk/*/gsd/train_gsd*.jsonl
+  valid_manifest: data/ru/gsd/valid_gsd*.jsonl,data/uk/*/gsd/valid_gsd*.jsonl
+  latent_stats: data/ru/gsd/train_latent_stats*.json   # one normalisation for both languages
+  language_sampling_alpha: 0.5   # 1000 h ru + 100 h uk -> uk is repeated ~3x (share by hours^0.5)
+train:
+  run_dir: runs/gsd_small_ru_uk

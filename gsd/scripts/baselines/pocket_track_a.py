@@ -1,11 +1,12 @@
 #!/usr/bin/env python
-"""Track A: a Russian Pocket TTS with the official training code (baseline + shared latent space).
+"""Track A: a Russian (or Ukrainian) Pocket TTS with the official training code (baseline + shared latent space).
 
 GSD (track B) models the same Mimi-VAE latents, so both tracks share data preparation, latents and
 decoder, and can be compared 1:1 on the same test set.
 
     # 0. clone the training code:  git clone https://github.com/kyutai-labs/pocket-tts ../pocket-tts
     python scripts/baselines/pocket_track_a.py commands --pocket-repo ../pocket-tts --data data/ru
+    python scripts/baselines/pocket_track_a.py commands --pocket-repo ../pocket-tts --data data/uk/lada --language uk
     python scripts/baselines/pocket_track_a.py tokenizer --manifest data/ru/train.jsonl --out data/ru/tokenizer
     python scripts/baselines/pocket_track_a.py config --pocket-repo ../pocket-tts --data data/ru \
         --tokenizer data/ru/tokenizer.model --out configs/pocket_ru.yaml --batch-size 16 --grad-accum 4
@@ -19,6 +20,10 @@ embedding for a new tokenizer (on Czech it reached the WER of a scratch run ~2.5
 batch 64 wants ~56 GB, ``batch_size: 16`` + ``grad_accum_steps: 4`` fits ~16 GB; the tokenizer is a
 sentencepiece unigram model with 4000 pieces (``train_tokenizer.py``); the default aligner is English
 (``facebook/wav2vec2-base-960h``) — use a Russian CTC model for Russian.
+
+Pocket TTS has no language condition: Track A is one model per language (its own tokenizer). For
+Ukrainian, align with ``scripts/align.py --language uk`` (w2v-BERT 2.0 CTC; whether the official
+``align_data.py`` loads w2v-BERT models was not checked — it was written for wav2vec2).
 """
 
 from __future__ import annotations
@@ -42,20 +47,27 @@ RU_ALIGNER = "jonatasgrosman/wav2vec2-large-xlsr-53-russian"
 def cmd_commands(args) -> None:
     repo, data = Path(args.pocket_repo).resolve(), Path(args.data).resolve()
     tok = data / "tokenizer"
+    lang = args.language
+    if lang == "ru":
+        align = (f"cd {repo} && python -m training.scripts.align_data {data}/train.jsonl {data}/train_aligned.jsonl "
+                 f"--model {RU_ALIGNER} --device cuda\n   (или: python scripts/align.py {data}/train.jsonl "
+                 f"{data}/train_aligned.jsonl)")
+    else:
+        align = (f"python scripts/align.py {data}/train.jsonl {data}/train_aligned.jsonl --language {lang} --device cuda"
+                 f"\n   python scripts/align.py {data}/valid.jsonl {data}/valid_aligned.jsonl --language {lang} --device cuda")
     steps = [
         ("Сырые манифесты (формат Pocket TTS)",
-         f"python scripts/prepare_manifest.py --format <pairs|nemo|tsv|parquet> --input <корпус> --out {data}"),
-        ("Выравнивание слов (русская CTC-модель)",
-         f"cd {repo} && python -m training.scripts.align_data {data}/train.jsonl {data}/train_aligned.jsonl "
-         f"--model {RU_ALIGNER} --device cuda\n   (или: python scripts/align.py {data}/train.jsonl {data}/train_aligned.jsonl)"),
+         f"python scripts/prepare_manifest.py --format <pairs|nemo|tsv|parquet|ljspeech> --input <корпус> "
+         f"--language {lang} --stress auto --out {data}"),
+        (f"Выравнивание слов (CTC-модель для '{lang}')", align),
         ("Токенизатор", f"cd {repo} && python -m training.scripts.train_tokenizer {tok} {data}/train.jsonl"
                         f"\n   (затем python -m training.scripts.convert_tokenizer {tok}.model — как печатает скрипт)"),
         ("Конфиг дообучения на язык",
          f"python scripts/baselines/pocket_track_a.py config --pocket-repo {repo} --data {data} "
-         f"--tokenizer {tok}.model --out {data}/pocket_ru.yaml"),
+         f"--tokenizer {tok}.model --out {data}/pocket_{lang}.yaml --run-dir runs/pocket_{lang}"),
         ("Латенты Mimi (общие для Track A и B)",
-         f"cd {repo} && python -m training.scripts.precompute_latents {data}/pocket_ru.yaml"),
-        ("Обучение", f"cd {repo} && python training/train.py {data}/pocket_ru.yaml"),
+         f"cd {repo} && python -m training.scripts.precompute_latents {data}/pocket_{lang}.yaml"),
+        ("Обучение", f"cd {repo} && python training/train.py {data}/pocket_{lang}.yaml"),
         ("Дистилляция 24 -> 6 слоёв (по рецепту depth_distill.yaml)", f"cd {repo} && см. training/README.md"),
         ("Синтез", "pocket-tts generate --config <yaml модели> --voice <ваш.wav> --text \"Привет!\""),
         ("GSD на тех же латентах",
@@ -170,6 +182,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("commands", help="print the whole track A pipeline")
     p.add_argument("--pocket-repo", default="../pocket-tts")
     p.add_argument("--data", default="data/ru")
+    p.add_argument("--language", default="ru", help="ru | uk (aligner and file names)")
     p = sub.add_parser("tokenizer", help="train the sentencepiece tokenizer")
     p.add_argument("--manifest", nargs="+", required=True)
     p.add_argument("--out", required=True, help="model prefix")
