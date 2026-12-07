@@ -1,5 +1,7 @@
 # Nova — личный голос, собранный GSD (только для личного использования).
 # Запуск:  python scripts/run_voice.py examples/nova.gsd --respond echo --transcribe gigaam:v3_e2e_rnnt
+# Двуязычная модель (ru + uk): язык каждой реплики — по буквам текста (language: auto) или явно.
+# Для русской модели: model "runs/gsd_small_ru/latest.pt" и без украинской строки ниже.
 
 voice Nova {
     identity: persistent;            # Voice DNA сохраняется и переиспользуется
@@ -11,13 +13,15 @@ voice Nova {
     streaming: full_duplex;          # слышит собеседника, пока говорит (нужна duplex-модель)
 
     dna: "voices/nova.pt";
-    reference: "data/own/wav/s01/ru_phonetic_0010__neutral__0.wav";
-    model: "runs/gsd_small_ru/latest.pt";
+    reference: "data/own/wav/s01/ru_phonetic_0010__neutral__0.wav" + "data/own_uk/wav/uk01/uk_phonetic_0010__neutral__0.wav";
+    model: "runs/gsd_small_ru_uk/latest.pt";
     codec: "pocket:english";         # Mimi-VAE из Pocket TTS: 24 кГц, 12.5 Гц, 32 измерения
     guidance: 1.5;
+    language: auto;                  # ru | uk | auto
 }
 
 Nova.speak("Привет! Я *Нова*. Сегодня я говорю чуть иначе, чем вчера.", output: "out/hello.wav");
 Nova.speak("И это нормально: люди никогда не произносят одну фразу дважды одинаково.", output: "out/hello_2.wav");
+Nova.speak("Привіт! А тепер українською: голос той самий.", output: "out/hello_uk.wav");
 Nova.converse(input: microphone, output: speaker, interruption: natural, state: persistent,
               respond: brain, transcribe: ears);

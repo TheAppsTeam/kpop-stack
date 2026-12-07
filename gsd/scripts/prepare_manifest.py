@@ -232,8 +232,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-duration", type=float, default=30.0)
     ap.add_argument("--valid-fraction", type=float, default=0.01)
     ap.add_argument("--valid-speakers", nargs="*", default=[], help="hold these speakers out entirely")
-    ap.add_argument("--valid-by", choices=["utterance", "session"], default="session",
-                    help="split unit (session keeps neighbouring utterances together)")
+    ap.add_argument("--valid-by", choices=["utterance", "session", "group"], default="session",
+                    help="split unit: session keeps neighbouring utterances together; group keeps all "
+                         "renditions of one text together (own recordings, see record_voice.py)")
     ap.add_argument("--language", default=None,
                     help="language code written to every record (ru, uk, ...); default: kept from --format "
                          "manifest records, else ru")
@@ -296,7 +297,11 @@ def main(argv=None) -> int:
         for key in ("group", "is_end", "style"):
             if item.get(key) is not None:
                 rec[key] = item[key]
-        unit = rec["session"] if args.valid_by == "session" else rec["audio_filepath"] + str(start)
+        unit = rec["audio_filepath"] + str(start)
+        if args.valid_by == "session":
+            unit = rec["session"]
+        elif args.valid_by == "group" and rec.get("group") is not None:
+            unit = f"group:{rec['group']}"
         held = (rec["speaker"] in args.valid_speakers or str(item.get("speaker", "")) in args.valid_speakers
                 or is_valid(unit, args.valid_fraction))
         (valid if held else train).append(rec)

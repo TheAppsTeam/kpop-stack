@@ -2,6 +2,8 @@
 
 GSD не дообучает чужую модель целиком. Из шести опорных моделей замысла он берёт **идеи**, а **веса** использует только у кодека (Mimi из Pocket TTS) и у вспомогательных моделей: ASR, выравнивание, ударения.
 
+Для украинского архитектура та же: язык — один эмбеддинг в той же модели ([01_ARCHITECTURE](01_ARCHITECTURE.md), раздел 11). Меняются только вспомогательные модели (раздел 3).
+
 ## 1. Шесть опорных моделей замысла
 
 | Модель | Что взято | Где в GSD | Веса нужны? |
@@ -19,18 +21,25 @@ GSD не дообучает чужую модель целиком. Из шес�
 |---|---|---|---|
 | Kyutai Pocket TTS (~100M, CPU, 6 языков без русского) | codec + baseline: Mimi-VAE латенты (32 × 12.5 Гц, 24 кГц), Track A — дообучение на русский | код MIT; веса — CC BY 4.0 по зеркалам на HF (проверить карточку); голоса — по своим карточкам ⚠️ | [1](https://github.com/kyutai-labs/pocket-tts), [2](https://huggingface.co/kyutai/pocket-tts), [3](https://arxiv.org/abs/2509.06926) |
 | Kyutai Moshi + Mimi | reference: full-duplex (два аудиопотока + inner monologue), кодек Mimi | проверить (у кода и весов разные лицензии) ⚠️ | [1](https://github.com/kyutai-labs/moshi), [2](https://arxiv.org/abs/2410.00037) |
-| Sesame CSM | reference: речь, обусловленная историей диалога | проверить ⚠️ | [1](https://github.com/SesameAILabs/csm) |
-| StyleTTS 2 | reference: стиль как латент, диффузия стиля | проверить (код) ⚠️ | [1](https://github.com/yl4579/StyleTTS2), [2](https://arxiv.org/abs/2306.07691) |
-| VITS | reference: VAE + normalizing flow + стохастические длительности | проверить (код) ⚠️ | [1](https://github.com/jaywalnut310/vits), [2](https://arxiv.org/abs/2106.06103) |
-| SPARC (Speech Articulatory Coding) | artic: EMA + F0 + громкость из речи — цели Coarticulation Engine | проверить в репозитории ⚠️ | [1](https://github.com/Berkeley-Speech-Group/Speech-Articulatory-Coding), [2](https://arxiv.org/abs/2406.12998), [3](https://pypi.org/project/speech-articulatory-coding/) |
+| Sesame CSM | reference: речь, обусловленная историей диалога (контекст реплик и их звучания) | проверить ⚠️ | [1](https://github.com/SesameAILabs/csm) |
+| StyleTTS 2 | reference: стиль как латент, диффузия стиля, адверсариальное обучение | проверить (код) ⚠️ | [1](https://github.com/yl4579/StyleTTS2), [2](https://arxiv.org/abs/2306.07691) |
+| VITS | reference: VAE + normalizing flow + стохастический предсказатель длительностей | проверить (код) ⚠️ | [1](https://github.com/jaywalnut310/vits), [2](https://arxiv.org/abs/2106.06103) |
+| SPARC (Speech Articulatory Coding, UC Berkeley) | artic: артикуляторные траектории (EMA) + F0 + громкость из речи — цели Coarticulation Engine | проверить в репозитории ⚠️ | [1](https://github.com/Berkeley-Speech-Group/Speech-Articulatory-Coding), [2](https://arxiv.org/abs/2406.12998), [3](https://pypi.org/project/speech-articulatory-coding/) |
 | Articulatory DDSP vocoder | reference: синтез из EMA+F0+громкости (0.4M параметров) | проверить ⚠️ | [1](https://arxiv.org/abs/2409.02451) |
 | GigaAM v3 (Sber) | asr: русский ASR для WER/CER и расшифровки своих записей | MIT (по карточке HF) | [1](https://huggingface.co/ai-sage/GigaAM-v3), [2](https://github.com/salute-developers/GigaAM) |
-| T-one (T-Bank) | asr: потоковый русский ASR — `listen()` в Live-режиме | Apache 2.0 | [1](https://huggingface.co/t-tech/T-one), [2](https://github.com/voicekit-team/T-one) |
-| wav2vec2-large-xlsr-53-russian | align: CTC-выравнивание слов (`scripts/align.py`) | проверить карточку ⚠️ | [1](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-russian) |
-| RUAccent | text: ударения (`+`) и снятие омографии | не подтверждена — проверить LICENSE ⚠️ | [1](https://github.com/Den4ikAI/ruaccent), [2](https://aclanthology.org/2025.coling-main.444) |
-| Voice Activity Projection | reference/teacher: предсказание смены реплик | проверить ⚠️ | [1](https://github.com/ErikEkstedt/VoiceActivityProjection), [2](https://arxiv.org/abs/2401.04868) |
-| Qwen3-Omni-30B-A3B-Instruct | thinker: «мозг» Live-режима (понимание и ответ, включая русскую речь) | Apache 2.0 | [1](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct), [2](https://github.com/QwenLM/Qwen3-Omni), [3](https://arxiv.org/abs/2509.17765) |
-| Chatterbox Multilingual (Resemble AI, 0.5B) | baseline + синтетические собеседники для диалоговых данных (есть русский) | MIT (по карточке HF) | [1](https://huggingface.co/ResembleAI/chatterbox) |
+| T-one (T-Bank) | asr: потоковый русский ASR (телефония) — listen() в Live-режиме | Apache 2.0 | [1](https://huggingface.co/t-tech/T-one), [2](https://github.com/voicekit-team/T-one) |
+| wav2vec2-large-xlsr-53-russian | align: CTC forced alignment слов (scripts/align.py) | проверить карточку ⚠️ | [1](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-russian) |
+| RUAccent | text: ударения (+) и снятие омографии в русском тексте | не подтверждена — проверить LICENSE ⚠️ | [1](https://github.com/Den4ikAI/ruaccent), [2](https://aclanthology.org/2025.coling-main.444) |
+| w2v-BERT 2.0 Ukrainian v2.1 (Yehor) | align + asr: украинский CTC — выравнивание слов (align.py --language uk) и буквальный WER | Apache 2.0 (карточка HF) | [1](https://huggingface.co/Yehor/w2v-bert-uk-v2.1), [2](https://github.com/egorsmkv/speech-recognition-uk) |
+| Whisper large-v3 (OpenAI) | asr: многоязычный ASR (uk, ru) — WER на украинском (--asr auto) | MIT (репозиторий openai/whisper) — сверить с карточкой HF ⚠️ | [1](https://huggingface.co/openai/whisper-large-v3), [2](https://github.com/openai/whisper) |
+| NVIDIA Citrinet 1024 Ukrainian | asr: сильный украинский ASR (NeMo) | проверить карточку ⚠️ | [1](https://huggingface.co/nvidia/stt_uk_citrinet_1024_gamma_0_25), [2](https://github.com/egorsmkv/speech-recognition-uk) |
+| ukrainian-word-stress (lang-uk) | text: ударения в украинском тексте (prepare_manifest.py --stress auto) | MIT | [1](https://pypi.org/project/ukrainian-word-stress/), [2](https://github.com/lang-uk/ukrainian-word-stress) |
+| tts_uk (RAD-TTS++ + Vocos; голоса Tetiana, Lada, Mykyta) | baseline: украинский TTS | MIT (по репозиторию) | [1](https://github.com/egorsmkv/tts_uk) |
+| ukrainian-tts (robinhad, ESPnet) | baseline: украинский TTS | проверить ⚠️ | [1](https://github.com/robinhad/ukrainian-tts) |
+| StyleTTS 2 Ukrainian (patriotyk) | baseline: украинский StyleTTS 2 | не указана — проверить ⚠️ | [1](https://huggingface.co/patriotyk/styletts2-ukrainian) |
+| Voice Activity Projection | reference/teacher: предсказание смены реплик (turn-taking) | проверить ⚠️ | [1](https://github.com/ErikEkstedt/VoiceActivityProjection), [2](https://arxiv.org/abs/2401.04868) |
+| Qwen3-Omni-30B-A3B-Instruct | thinker: «мозг» Live-режима (понимание и ответ; речь вкл. русский) | Apache 2.0 | [1](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct), [2](https://github.com/QwenLM/Qwen3-Omni), [3](https://arxiv.org/abs/2509.17765) |
+| Chatterbox Multilingual (Resemble AI, 0.5B) | baseline + синтетические собеседники для диалоговых данных (поддерживает русский) | MIT (по карточке HF) | [1](https://huggingface.co/ResembleAI/chatterbox) |
 | ESpeech-TTS-1 (F5-TTS, русский) | baseline: русский TTS | Apache 2.0 (по карточке) | [1](https://huggingface.co/ESpeech/ESpeech-TTS-1_SFT-256K) |
 | F5-TTS-Russian | baseline: русский TTS | CC BY-NC-SA 4.0 | [1](https://huggingface.co/hotstone228/F5-TTS-Russian) |
 | Microsoft VibeVoice | reference: непрерывные токенайзеры 7.5 Гц + next-token diffusion | TTS-код удалён из официального репозитория (ASR и Realtime-0.5B остаются) | [1](https://github.com/microsoft/VibeVoice) |
@@ -46,6 +55,27 @@ GSD не дообучает чужую модель целиком. Из шес�
 | `LatentRecognizer` (CTC по символам) | `train.py --task latent_asr` | Semantic loss (разборчивость) и метрика `latent_cer` |
 | `LatentSpeakerEncoder` (AAM-softmax) | `train.py --task latent_spk` | Speaker Identity loss и метрика `speaker_sim` |
 | Свой потоковый VAE-кодек | `train.py --task codec` | запасной кодек, если Mimi не устроит |
+
+Обе латентные модели языконезависимы. `LatentRecognizer` распознаёт символы общего алфавита (в нём есть і ї є ґ), поэтому для двуязычной модели его обучают на смеси ru+uk, в отдельной папке: иначе запуск продолжит русский чекпоинт из `runs/latent_asr`.
+
+```bash
+python scripts/train.py --task latent_asr --config configs/small_ru_uk.yaml train.run_dir=runs/latent_asr_ru_uk
+python scripts/train.py --task latent_spk --config configs/small_ru_uk.yaml train.run_dir=runs/latent_spk_ru_uk
+```
+
+### Внешние вспомогательные модели по языкам
+
+Значения по умолчанию заданы в `gsd/text/languages.py`.
+
+| Задача | ru | uk |
+|---|---|---|
+| ASR для WER/CER (`--asr auto`) | GigaAM v3 (`gigaam:v3_e2e_rnnt`) | Whisper large-v3 (`hf:openai/whisper-large-v3`); дословнее, без «исправлений» языковой моделью, — `hf:Yehor/w2v-bert-uk-v2.1` |
+| Выравнивание слов (`align.py --language`) | wav2vec2-large-xlsr-53-russian | w2v-BERT 2.0 uk v2.1 |
+| Ударения (`prepare_manifest.py --stress auto`) | RUAccent | ukrainian-word-stress |
+| Числа словами (код их не раскрывает: сделать заранее, если в данных числа прописью) | `num2words(n, lang="ru")` | `num2words(n, lang="uk")` |
+| Распознавание в Live (`run_voice.py --transcribe`) | `gigaam:v3_e2e_rnnt`; потоковый T-one — своим хуком `transcribe` (в `build_asr` его нет) | `hf:openai/whisper-large-v3` |
+
+GigaAM обучен только на русском: на украинской речи его WER бессмыслен, и `build_asr` об этом предупреждает. Whisper сам «нормализует» текст, поэтому его WER на синтезе обычно ниже дословного. Для сравнения чекпоинтов берите один и тот же распознаватель.
 
 ## 4. Full-Duplex: состояние области (на конец 2026)
 
@@ -72,3 +102,4 @@ GSD не дообучает чужую модель целиком. Из шес�
 - **Готовые русские TTS как основу** (ESpeech, F5-TTS-Russian). Это другая архитектура (не потоковая AR по кадру) и другие лицензии. Они остаются как baseline для сравнения.
 - **VibeVoice TTS** — код синтеза убран из официального репозитория.
 - **Emilia** — в ней нет русского. Только для опционального многоязычного претрейна.
+- **Готовые украинские TTS как основу** (tts_uk, ukrainian-tts, StyleTTS 2 uk) — по той же причине, что и русские: другая архитектура. Они нужны как baseline для украинского. А голоса Lada и Mykyta из их датасетов — хорошие данные для GSD ([03_DATA](03_DATA.md), раздел 8).

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gsd-speech"
+version = "0.1.0"
+description = "Generative Speech Dynamics: a speech generator with Voice DNA, a dynamic speaker state and hierarchical variability (Russian + Ukrainian)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Personal use" }
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "soundfile>=0.12",
+    "pyyaml>=6.0",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+# data preparation: downloads, parquet corpora, CTC alignment (wav2vec2 / w2v-BERT), sentencepiece tokenizer
+data = ["huggingface_hub>=0.23", "pyarrow>=14", "transformers>=4.40", "sentencepiece>=0.2"]
+# Mimi-VAE latents and Track A (Kyutai Pocket TTS)
+pocket = ["pocket-tts>=1.0"]
+# Russian text and ASR: stress (RUAccent), GigaAM (the PyPI release is old: v3 models come from the repository)
+ru = ["ruaccent>=1.5", "gigaam @ git+https://github.com/salute-developers/GigaAM"]
+# Ukrainian text: stress (ukrainian-word-stress, downloads Stanza models on first use), numbers in words
+uk = ["ukrainian-word-stress>=1.0", "num2words>=0.5"]
+# evaluation with Whisper / CTC recognisers
+eval = ["transformers>=4.40"]
+# microphone and speaker: recording your voice, live conversation
+live = ["sounddevice>=0.4"]
+# articulatory targets (SPARC)
+artic = ["speech-articulatory-coding"]
+dev = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+include = ["gsd*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

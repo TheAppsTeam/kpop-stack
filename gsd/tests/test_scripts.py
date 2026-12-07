@@ -171,3 +171,32 @@ def test_prepare_dialogs(corpus, tmp_path):
     assert len(recs) >= 4 and all(r["partner_latents_file"] and r["vad_file"] for r in recs)
     with np.load(out / recs[0]["vad_file"]) as v:
         assert v["va"].shape[1] == 2 and float(v["rate"]) == 50.0
+
+
+def test_check_transcripts(tmp_path, monkeypatch):
+    check_transcripts = importlib.import_module("check_transcripts")
+    import gsd.evaluation.asr as asr_mod
+
+    for i in range(3):
+        save_audio(tmp_path / "wav" / f"u{i}.wav", np.zeros(16000, np.float32), 16000)
+    recs = [{"path": f"wav/u{i}.wav", "start": 0.0, "duration": 1.0, "transcript": t, "language": lang}
+            for i, (t, lang) in enumerate([("Прив+іт, *світе*!", "uk"), ("мы поедем", "ru"), ("добрий день", "uk")])]
+    (tmp_path / "m.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs), encoding="utf-8")
+    heard = {"uk": iter(["привіт світе", "добрий вечір"]), "ru": iter(["мы поедем"])}
+
+    class FakePool:  # an ASR per language without downloading anything
+        def __init__(self, spec, device="cpu"):
+            self.spec = spec
+
+        def __call__(self, wav, sr, language="ru"):
+            return next(heard[language])
+
+    monkeypatch.setattr(asr_mod, "ASRPool", FakePool)
+    clean = tmp_path / "out" / "clean.jsonl"
+    assert check_transcripts.main([str(tmp_path / "m.jsonl"), "--out", str(tmp_path / "out" / "r.tsv"),
+                                   "--threshold", "0.25", "--write-clean", str(clean)]) == 0
+    report = (tmp_path / "out" / "r.tsv").read_text(encoding="utf-8").splitlines()
+    assert report[1].startswith("0.500") and "добрий вечір" in report[1]  # worst first
+    kept = [json.loads(line) for line in clean.read_text(encoding="utf-8").splitlines()]
+    assert [r["transcript"] for r in kept] == ["Прив+іт, *світе*!", "мы поедем"]  # stress/emphasis are not errors
+    assert all(Path(r["path"]).is_absolute() and Path(r["path"]).exists() and "_root" not in r for r in kept)

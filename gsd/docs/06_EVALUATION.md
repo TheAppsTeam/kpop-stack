@@ -24,6 +24,28 @@ python scripts/evaluate_wavs.py --wavs eval/pocket_wavs --texts eval/gsd/texts.t
     --speaker-encoder runs/latent_spk/latest.pt --reference ref.wav --out eval/pocket
 ```
 
+### Двуязычная модель (ru + uk)
+
+```bash
+# каждый текст синтезируется на своём языке (поле language записи); ASR выбирается по языку
+python scripts/evaluate_gsd.py --checkpoint runs/gsd_small_ru_uk/latest.pt \
+    --manifest 'data/ru/gsd/valid_gsd*.jsonl,data/uk/*/gsd/valid_gsd*.jsonl' \
+    --codec pocket:english --asr auto \
+    --recognizer runs/latent_asr_ru_uk/latest.pt --speaker-encoder runs/latent_spk_ru_uk/latest.pt \
+    --n-texts 100 --renditions 4 --out eval/ru_uk
+
+# только украинский
+python scripts/evaluate_gsd.py ... --language uk --out eval/uk
+
+# свои распознаватели по языкам
+python scripts/evaluate_gsd.py ... --asr ru=gigaam:v3_e2e_rnnt,uk=hf:Yehor/w2v-bert-uk-v2.1
+```
+
+- `--asr auto`: ru — GigaAM v3, uk — Whisper large-v3 ([04_MODELS](04_MODELS.md), раздел 3).
+- Рядом с `texts.txt` пишется `languages.txt`, по строке на текст. `evaluate_wavs.py` читает его сам, поэтому Track A (`pocket_track_a.py`, отдельная модель на язык) оценивается на тех же текстах теми же распознавателями. Без этого файла язык определяется по буквам (`--language auto`, `--default-language ru`).
+- Сводка содержит общие строки и строки по языкам: `wer[ru]`, `wer[uk]`, `speaker_sim[uk]` и т. д. Смотрите их отдельно: средняя по двум языкам скрывает отставание украинского.
+- `--n-texts` берёт случайные записи манифеста, и доли языков в выборке повторяют доли в манифесте. Для ровного сравнения запускайте `--language ru` и `--language uk` отдельно.
+
 Каждый запуск пишет `report.json` (по каждому тексту) и `summary.md` (сводка). `evaluate_gsd.py` дополнительно сохраняет `000.wav`… — первое исполнение каждого текста, для прослушивания.
 
 `--asr`:
@@ -73,6 +95,13 @@ python scripts/evaluate_wavs.py --wavs eval/pocket_wavs --texts eval/gsd/texts.t
 
 Цели — ориентиры этого проекта, а не опубликованные результаты. Уточняйте их по первым измерениям Track A.
 
+**Украинский.** Абсолютные цели по WER сюда не переносятся: распознаватели другие, а у Whisper своя нормализация. Цели относительные:
+
+- `wer[uk]` ≤ 1.5 × WER того же распознавателя на реальных отложенных украинских записях; и не хуже украинского Track A;
+- `wer[ru]` двуязычной модели ≤ 1.1 × WER русской модели того же размера: украинский не должен «портить» русский;
+- `speaker_sim[uk]` своего голоса — не ниже `speaker_sim[ru]` минус 0.05. Голос один, значит и сходство должно быть одним;
+- остальные метрики (`variability_ratio`, `state_tau_s`, `length_ratio`) — в тех же диапазонах, что и для русского.
+
 ## 4. Тесты управляемости
 
 Если вход модели можно изменить, а результат не меняется, значит модель этот вход игнорирует.
@@ -112,6 +141,7 @@ python scripts/synthesize.py ... --state energy=-0.8 --seed 1 --out eval/steer/q
 3. **ABX идентичности**: «X — тот же человек, что A или B?» с вашими записями.
 4. **Длинная форма**: 5–10 минут чтения в режиме `--session`. Есть ли дрейф голоса, естественны ли вдохи?
 5. **Диалог** (фаза 5): 5 разговоров по 5 минут. Учитывайте перебивания, неловкие паузы и ложные остановки на «угу».
+6. **Акцент** (украинский): носитель языка слушает 20 фраз и отмечает русское произношение: взрывное «г», «и» как [i], «аканье», мягкость перед «е», «в» как [v] в конце слога. Тот же тест — для русского у двуязычной модели: нет ли украинских черт.
 
 Протокол: слушатели не знают, какая система звучит; порядок случайный; громкость выровнена (например −23 LUFS); каждую оценку записывайте в таблицу с seed и чекпоинтом.
 

@@ -10,7 +10,8 @@ Package layout (mirrors docs/01_ARCHITECTURE.md):
 - ``gsd.voice``         Voice DNA, prosody, coarticulation (phonetic context), breath dynamics
 - ``gsd.conversation``  speech memory, full-duplex fusion, turn-taking (VAP), interruption policy
 - ``gsd.codec``         streaming continuous-latent audio codec + Pocket TTS / Mimi backend
-- ``gsd.text``          text normalisation and tokenisation (Russian/English, stress, emphasis)
+- ``gsd.text``          text normalisation and tokenisation (Russian, Ukrainian, English; stress,
+                        emphasis) and the language table (detection, per-language tools)
 - ``gsd.training``      datasets, alignment, losses, auxiliary models, trainer
 - ``gsd.evaluation``    intelligibility / identity / variability metrics
 - ``gsd.runtime``       streaming inference, voice DSL + language bindings, audio I/O, server

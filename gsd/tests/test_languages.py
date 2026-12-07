@@ -171,6 +171,36 @@ def test_dataset_languages_roots_and_balancing(tmp_path):
         GSDDataset(spec, _cfg(languages=("ru",)), tok)
 
 
+def test_manifest_repeat_and_groups(tmp_path):
+    from gsd.training.dataset import manifest_parts, read_manifests
+
+    corpus = _corpus(tmp_path / "corpus", 4, speaker="c")
+    own = _corpus(tmp_path / "own", 2, language="uk", speaker="me")
+    recs = [json.loads(line) for line in own.read_text(encoding="utf-8").splitlines()]
+    for r in recs:
+        r["group"] = "p1"  # two renditions of one text
+    own.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs), encoding="utf-8")
+    spec = f"{tmp_path / 'own' / '*.jsonl'}@3,{corpus}"
+    assert manifest_parts(spec) == [(str(own), 3), (str(corpus), 1)]
+    records, _ = read_manifests(spec)
+    assert [r.get("_repeat", 1) for r in records] == [3, 3, 1, 1, 1, 1]
+    with pytest.raises(ValueError):
+        manifest_parts(f"{corpus}@0")
+    tok = CharTokenizer()
+    ds = GSDDataset(spec, _cfg(), tok, train=True)
+    assert len(ds) == 2 * 3 + 4
+    assert len(GSDDataset(spec, _cfg(), tok, train=False)) == 6  # validation: no repeats
+    # language balance multiplies the manifest repeat: uk (2 utts) x2 by alpha=0 -> 2 x 3 x 2
+    assert len(GSDDataset(spec, _cfg(language_sampling_alpha=0.0), tok, train=True)) == 12 + 4
+    groups = ds.groups()
+    by_group: dict = {}
+    for j, g in enumerate(groups):
+        if g >= 0:
+            by_group.setdefault(g, []).append(ds.index[j])
+    assert len(by_group) == 3  # one group per copy
+    assert all(sorted(members) == sorted(set(members)) and len(members) == 2 for members in by_group.values())
+
+
 def test_language_repeats():
     assert language_repeats({"ru": 1000.0, "uk": 10.0}, 0.5) == {"ru": 1, "uk": 10}
     assert language_repeats({"ru": 1000.0, "uk": 10.0}, 1.0) == {"ru": 1, "uk": 1}
@@ -244,6 +274,20 @@ def test_prepare_manifest_language_and_prefix(tmp_path):
     recs = [json.loads(line) for line in open(out / "train.jsonl", encoding="utf-8")]
     assert len(recs) == 2 and {r["language"] for r in recs} == {"uk"} and {r["speaker"] for r in recs} == {"lada_spk0"}
     assert prepare_manifest.stress_to_plus("Приві́т, сві́те") == "Прив+іт, св+іте"
+    # own recordings: every rendition of a text lands on the same side of the split
+    own = [{"path": str(tmp_path / "raw" / "spk0" / f"u{i % 2}.wav"), "start": 0.0, "duration": 1.0,
+            "transcript": "Текст номер {}.".format(i // 4), "speaker": "me", "session": f"me/s0{i % 3}",
+            "group": f"uk_phonetic_{i // 4:04d}", "style": "neutral", "take": i % 4, "language": "uk"}
+           for i in range(40)]
+    (tmp_path / "recordings.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in own), encoding="utf-8")
+    assert prepare_manifest.main(["--format", "manifest", "--input", str(tmp_path / "recordings.jsonl"),
+                                  "--out", str(tmp_path / "own"), "--valid-by", "group", "--valid-fraction", "0.5"]) == 0
+    sides = {}
+    for name in ("train", "valid"):
+        for line in open(tmp_path / "own" / f"{name}.jsonl", encoding="utf-8"):
+            sides.setdefault(json.loads(line)["group"], set()).add(name)
+    assert len(sides) == 10 and all(len(v) == 1 for v in sides.values())
+    assert {"train", "valid"} == set().union(*sides.values())
     assert prepare_manifest.has_stress("з+амок") and not prepare_manifest.has_stress("замок")
 
 

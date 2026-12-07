@@ -57,36 +57,57 @@ def read_jsonl(path: Union[str, Path]) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def manifest_files(spec: Union[str, Path]) -> list[str]:
-    """Files of a manifest spec: a path, a glob (shards ``train_gsd*.jsonl``, corpora
-    ``data/*/gsd/train_gsd*.jsonl``) or several of them separated by commas."""
+_REPEAT_SUFFIX = re.compile(r"^(?P<path>.+)@(?P<n>\d+)$")
+
+
+def manifest_parts(spec: Union[str, Path]) -> list[tuple[str, int]]:
+    """``(file, repeat)`` of a manifest spec: a path, a glob (shards ``train_gsd*.jsonl``, corpora
+    ``data/*/gsd/train_gsd*.jsonl``) or several of them separated by commas. A part may end in ``@N``:
+    its utterances are repeated N times in training (e.g. a few hours of your own recordings mixed with
+    a large corpus: ``data/own/gsd/train_gsd*.jsonl@20,data/ru/gsd/train_gsd*.jsonl``)."""
     import glob
 
-    files: list[str] = []
+    parts: list[tuple[str, int]] = []
+    seen: set[str] = set()
     for part in [p.strip() for p in str(spec).split(",") if p.strip()]:
-        found = sorted(glob.glob(part)) if any(ch in part for ch in "*?[") else [part]
+        m = _REPEAT_SUFFIX.match(part)
+        pattern, repeat = (m["path"], int(m["n"])) if m else (part, 1)
+        if repeat < 1:
+            raise ValueError(f"Manifest repeat must be >= 1: '{part}'")
+        found = sorted(glob.glob(pattern)) if any(ch in pattern for ch in "*?[") else [pattern]
         if not found:
-            raise FileNotFoundError(f"No manifest matches '{part}'")
-        files.extend(f for f in found if f not in files)
-    if not files:
+            raise FileNotFoundError(f"No manifest matches '{pattern}'")
+        for f in found:
+            if f not in seen:
+                seen.add(f)
+                parts.append((f, repeat))
+    if not parts:
         raise FileNotFoundError(f"No manifest in '{spec}'")
-    return files
+    return parts
+
+
+def manifest_files(spec: Union[str, Path]) -> list[str]:
+    """Files of a manifest spec (see :func:`manifest_parts`)."""
+    return [f for f, _ in manifest_parts(spec)]
 
 
 def read_manifests(spec: Union[str, Path]) -> tuple[list[dict], Path]:
     """Records of all manifests of ``spec`` (see :func:`manifest_files`), concatenated.
 
     Every record remembers the folder of its own manifest in ``_root`` (relative paths resolve against
-    it, so corpora in different folders can be mixed); the second value is the first file's folder.
+    it, so corpora in different folders can be mixed) and, for ``file@N`` parts, ``_repeat`` = N (used by
+    training datasets only); the second value is the first file's folder.
     """
-    files = manifest_files(spec)
+    parts = manifest_parts(spec)
     records: list[dict] = []
-    for fn in files:
+    for fn, repeat in parts:
         root = str(Path(fn).parent)
         for r in read_jsonl(fn):
             r.setdefault("_root", root)
+            if repeat > 1:
+                r["_repeat"] = repeat
             records.append(r)
-    return records, Path(files[0]).parent
+    return records, Path(parts[0][0]).parent
 
 
 def record_root(r: dict, default: Path) -> Path:
@@ -334,7 +355,17 @@ class GSDDataset(Dataset):
             self.language_repeat = language_repeats(
                 self.language_hours, dc.language_sampling_alpha, dc.max_language_repeat
             )
-            self.index = [i for i in self.index for _ in range(self.language_repeat[self.language_of(self.records[i])])]
+        # repetition (training only): language balance x manifest "@N"; copy k of an utterance is kept
+        # apart from copy k' in groups(), so a group of renditions never holds the same take twice
+        self.copy: list[int] = [0] * len(self.index)
+        if train:
+            pairs = [
+                (i, k)
+                for i in self.index
+                for k in range(self.language_repeat[self.language_of(self.records[i])] * int(self.records[i].get("_repeat", 1)))
+            ]
+            self.index = [i for i, _ in pairs]
+            self.copy = [k for _, k in pairs]
 
     # -- helpers ------------------------------------------------------------------------------------
     def language_of(self, r: dict) -> str:
@@ -349,7 +380,12 @@ class GSDDataset(Dataset):
         return [min(self.frames_of(self.records[i]), self.max_frames) for i in self.index]
 
     def groups(self) -> list[int]:
-        return [self.group_ids.get(str(self.records[i].get("group")), -1) for i in self.index]
+        n = max(1, len(self.group_ids))
+        out = []
+        for i, k in zip(self.index, self.copy):
+            g = self.group_ids.get(str(self.records[i].get("group")), -1)
+            out.append(g + k * n if g >= 0 else -1)
+        return out
 
     def _path(self, r: dict, key: str) -> Path:
         return resolve_path(r[key], record_root(r, self.root))

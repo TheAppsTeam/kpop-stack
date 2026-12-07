@@ -56,6 +56,8 @@ def latent_loaders(cfg: GSDConfig, tok, args):
     train_ds = GSDDataset(cfg.data.train_manifest, cfg, tok, train=True)
     if len(train_ds) == 0:
         raise SystemExit(f"No usable utterances in {cfg.data.train_manifest} (need latents_file; see extract_features.py)")
+    unique = len(set(train_ds.index))
+    print(f"training utterances: {unique}" + (f" ({len(train_ds)} with repeats)" if len(train_ds) != unique else ""))
     print("languages:", {lang: f"{h:.1f} h x{train_ds.language_repeat.get(lang, 1)}"
                          for lang, h in sorted(train_ds.language_hours.items())})
     missing = [lang for lang in cfg.model.languages if lang not in train_ds.language_hours]
