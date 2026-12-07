@@ -1,0 +1,25 @@
+# Full duplex (phase 5): hears the partner stream while speaking, predicts turn-taking (VAP).
+# Data: two-channel dialogues (manifest records with partner_latents_file + vad_file).
+model:
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  gradient_checkpointing: true
+  text: {n_layers: 3, n_heads: 12, lookahead: 8}
+  voice: {dim: 384, hidden: 384}
+  flow: {width: 768, n_layers: 4}
+  duplex: true
+loss:
+  vap: 0.1
+data:
+  train_manifest: data/dialog/train.jsonl      # scripts/prepare_dialogs.py
+  valid_manifest: data/dialog/valid.jsonl
+  latent_stats: data/ru/gsd/train_latent_stats*.json   # the SAME normalisation as the init_from model
+  max_frames: 375
+train:
+  lr: 1.0e-4
+  max_steps: 100000
+  batch_size: 32
+  grad_accum: 2
+  run_dir: runs/gsd_duplex
+  init_from: runs/gsd_base_ru/latest.pt

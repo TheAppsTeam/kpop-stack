@@ -1,0 +1,23 @@
+# Nova — личный голос, собранный GSD (только для личного использования).
+# Запуск:  python scripts/run_voice.py examples/nova.gsd --respond echo --transcribe gigaam:v3_e2e_rnnt
+
+voice Nova {
+    identity: persistent;            # Voice DNA сохраняется и переиспользуется
+    generation: stochastic;          # каждый раз новое исполнение
+    context: semantic + acoustic;    # смысл текста + как звучали прошлые реплики (Speech Memory)
+    continuity: continuous;          # состояние S_t переходит из фразы в фразу
+    variation: adaptive;             # повторы звучат иначе, разброс растёт сам
+    articulation: contextual;        # полный контекст фразы (чтение); incremental — для живого режима
+    streaming: full_duplex;          # слышит собеседника, пока говорит (нужна duplex-модель)
+
+    dna: "voices/nova.pt";
+    reference: "data/own/wav/s01/ru_phonetic_0010__neutral__0.wav";
+    model: "runs/gsd_small_ru/latest.pt";
+    codec: "pocket:english";         # Mimi-VAE из Pocket TTS: 24 кГц, 12.5 Гц, 32 измерения
+    guidance: 1.5;
+}
+
+Nova.speak("Привет! Я *Нова*. Сегодня я говорю чуть иначе, чем вчера.", output: "out/hello.wav");
+Nova.speak("И это нормально: люди никогда не произносят одну фразу дважды одинаково.", output: "out/hello_2.wav");
+Nova.converse(input: microphone, output: speaker, interruption: natural, state: persistent,
+              respond: brain, transcribe: ears);

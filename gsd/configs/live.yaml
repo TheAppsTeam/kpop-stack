@@ -1,0 +1,20 @@
+# Live mode (text arrives incrementally, e.g. from an LLM): same core, limited text lookahead.
+# Fine-tune from a reading-mode checkpoint:  train.init_from=runs/gsd_small_ru/latest.pt
+model:
+  d_model: 512
+  n_layers: 10
+  n_heads: 8
+  text: {n_layers: 3, n_heads: 8, lookahead: 8}   # each symbol sees at most 8 symbols ahead
+  flow: {width: 512, n_layers: 4}
+data:
+  train_manifest: data/ru/gsd/train_gsd*.jsonl   # shards are concatenated
+  valid_manifest: data/ru/gsd/valid_gsd*.jsonl
+  latent_stats: data/ru/gsd/train_latent_stats*.json
+train:
+  lr: 1.0e-4
+  warmup_steps: 500
+  max_steps: 60000
+  schedule: constant
+  batch_size: 64
+  run_dir: runs/gsd_small_ru_live
+  init_from: runs/gsd_small_ru/latest.pt

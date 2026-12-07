@@ -1,0 +1,47 @@
+# GSD-S (~95M parameters): the Pocket-TTS-sized model, real time on a laptop CPU.
+# Latent space: Pocket TTS Mimi-VAE (24 kHz, 12.5 Hz, 32 dims) -> data shared with track A.
+model:
+  latent_dim: 32
+  frame_rate: 12.5
+  d_model: 512
+  n_layers: 10
+  n_heads: 8
+  ffn_mult: 4.0
+  text: {n_layers: 3, n_heads: 8, n_conv: 3, lookahead: null}
+  voice: {dim: 256, hidden: 256, n_layers: 3}
+  state: {dim: 64, probe_window: 12, train_noise: 0.02, infer_noise: 0.05, noise_tau_s: 2.0}
+  hierarchy: {conv_dim: 16, utt_dim: 32, word_dim: 8, free_bits: 0.05}
+  flow: {width: 512, n_layers: 4, batch_multiplier: 4, steps: 8}
+  memory_tokens: 8
+  use_breath: true
+  text_dropout: 0.2   # Pocket TTS uses 0.2/0.2
+  voice_dropout: 0.2
+loss:
+  flow: 1.0
+  stop: 0.1           # Pocket TTS eos_loss_weight
+  prosody: 0.1
+  kl: 0.01
+  kl_warmup_steps: 10000
+  state_probe: 0.05
+  state_smooth: 0.01
+  prominence: 0.05
+  breath: 0.05
+  guided_attention: 0.1   # helps alignment in the first ~20k steps; set to 0 later (train.py --override)
+data:
+  train_manifest: data/ru/gsd/train_gsd*.jsonl   # shards are concatenated
+  valid_manifest: data/ru/gsd/valid_gsd*.jsonl
+  latent_stats: data/ru/gsd/train_latent_stats*.json
+  tokenizer: char
+  max_frames: 375
+  use_context: true
+train:
+  lr: 2.0e-4
+  warmup_steps: 1000
+  max_steps: 400000
+  schedule: cosine
+  batch_size: 64
+  grad_accum: 1
+  ema_decay: 0.999
+  precision: bf16
+  run_dir: runs/gsd_small_ru
+  num_workers: 8

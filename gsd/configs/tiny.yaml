@@ -1,0 +1,26 @@
+# Tiny GSD (~0.6M parameters): smoke tests and CPU debugging on the synthetic dataset.
+#   python scripts/train.py --config configs/tiny.yaml --synthetic
+model:
+  d_model: 64
+  n_layers: 3
+  n_heads: 4
+  text: {n_layers: 1, n_heads: 4, n_conv: 1, dropout: 0.0}
+  voice: {dim: 32, hidden: 32, n_layers: 1}
+  state: {dim: 16}
+  hierarchy: {conv_dim: 4, utt_dim: 8, word_dim: 4, word_prior_layers: 1}
+  flow: {width: 64, n_layers: 2, batch_multiplier: 2, steps: 4}
+  memory_tokens: 2
+loss:
+  kl_warmup_steps: 200
+train:
+  lr: 1.0e-3
+  warmup_steps: 50
+  max_steps: 600
+  batch_size: 16
+  log_every: 50
+  ckpt_every: 300
+  eval_every: 300
+  ema_decay: 0.99
+  run_dir: runs/tiny
+  num_workers: 0
+  precision: fp32

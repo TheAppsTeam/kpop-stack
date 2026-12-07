@@ -1,0 +1,39 @@
+# Optional English prompts (original sentences) for a bilingual voice. Same conventions as ru_phonetic.txt.
+
+## narrative
+The bakery on the corner opens at six, long before the first bus arrives.
+We packed the car the night before, but still left an hour late.
+A thin layer of frost covered the windows of the old greenhouse.
+She keeps every letter she has ever received in a wooden box.
+The river was so calm that the bridge looked twice as tall.
+After the storm, the whole street smelled of wet leaves.
+
+## questions
+Have you seen my blue scarf anywhere?
+How long does it take to get to the station from here?
+Would you rather walk or take a taxi?
+Why is the kitchen light still on?
+Did you really finish the whole puzzle by yourself?
+
+## exclamations
+What a beautiful morning!
+Watch out, the floor is slippery!
+Finally, the weekend is here!
+
+## emphasis
+*I* never asked you to leave early.
+I *never* asked you to leave early.
+I never asked *you* to leave early.
+I never asked you to leave *early*.
+
+## dialogue
+Uh-huh, I see.
+Hang on a second.
+Wait, who told you that?
+Okay, sounds good to me.
+Hmm, let me think about it.
+Sorry, could you say that again?
+
+## long
+When the train finally stopped in the middle of the valley, nobody complained, because the snow on the mountains glowed pink in the last light of the evening.
+If the weather holds, we will cycle along the coast, stop for lunch in the fishing village, and come back before it gets dark.

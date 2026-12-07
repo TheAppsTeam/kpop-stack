@@ -1,0 +1,24 @@
+# generated data, models and outputs (large, personal or licensed: never commit)
+data/
+runs/
+models/
+voices/
+out/
+eval/
+*.safetensors
+*.pt
+*.wav
+*.flac
+*.mp3
+
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+build/
+dist/
+
+# secrets
+.env
