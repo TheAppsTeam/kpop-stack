@@ -173,6 +173,61 @@ python scripts/synthesize.py ... --state energy=-0.8 --seed 1 --out eval/steer/q
 
 Протокол: слушатели не знают, какая система звучит; порядок случайный; громкость выровнена (например −23 LUFS); каждую оценку записывайте в таблицу с seed и чекпоинтом.
 
-## 6. Регрессия по чекпоинтам
+## 6. Сравнение движков чтения: песенная модель против TTS
+
+Вопрос: читает ли открытая песенная модель (ACE-Step 1.5, MIT) текст лучше и живее, чем TTS, и нужна ли тогда своя модель для режима чтения. Решается замером, а не спором.
+
+**Тексты** — `prompts/compare_prose.txt`: 20 русских и 20 украинских фраз прозы. В них есть ловушки:
+- омографы («мука», «замок»);
+- числа словами, вопросы, прямая речь;
+- «ґ» и апострофы;
+- одна фраза на каждом языке стоит дважды: два чтения не должны звучать одинаково.
+
+**Голос** — 10–60 с вашего спокойного чтения одним файлом (`me.wav`).
+
+**1. ACE-Step** запускается в своём окружении. На Mac с Apple Silicon он работает; при нехватке памяти берите модель `acestep-v15-turbo` и без LM:
+
+```bash
+git clone https://github.com/ACE-Step/ACE-Step-1.5 && cd ACE-Step-1.5 && uv sync
+G=../kpop-stack/gsd
+# проба: две строки; послушайте, прежде чем запускать всё
+uv run python $G/scripts/baselines/acestep_read.py --ace-root . --texts $G/prompts/compare_prose.txt \
+    --voice me.wav --renditions 4 --out $G/eval/acestep --limit 2
+# всё: ваш голос в начале, дальше текст (extend)
+uv run python $G/scripts/baselines/acestep_read.py --ace-root . --texts $G/prompts/compare_prose.txt \
+    --voice me.wav --renditions 4 --out $G/eval/acestep
+# то же с «голосом дня»: каждый раз непрерывно изменённый образец
+uv run python $G/scripts/baselines/acestep_read.py --ace-root . --texts $G/prompts/compare_prose.txt \
+    --voice me.wav --renditions 4 --vary rendition --out $G/eval/acestep_vary
+```
+
+Если Python API ACE-Step на вашей машине не заведётся, файлы можно сделать в его интерфейсе вручную (Repaint/продолжение после вашего голоса). Называйте их `<номер строки>_<исполнение>.wav` (`0000_0.wav`, нумерация строк с нуля) и кладите в одну папку.
+
+**2. Другие системы** — в такие же папки:
+- русский Pocket TTS (Track A): `pocket_track_a.py generate ... --text-file prompts/compare_prose.txt --renditions 4`;
+- GSD: `synthesize.py ... --text-file prompts/compare_prose.txt --renditions 4`.
+
+У Pocket TTS нет готовой русской или украинской модели: сначала её нужно обучить (фаза 1). До этого сравнение идёт между режимами ACE-Step.
+
+**3. Сводка и слепое прослушивание** (окружение GSD):
+
+```bash
+python scripts/compare_readers.py --texts prompts/compare_prose.txt \
+    --system acestep=eval/acestep --system acestep_vary=eval/acestep_vary [--system pocket=eval/pocket_wavs] \
+    --asr auto --memory voices/me.history.jsonl --out eval/compare --blind
+```
+
+- `eval/compare/compare.md` — таблица: разборчивость по языкам, разброс, почти-повторы, отход от вашего голоса, скорость.
+- `eval/compare/listen.html` — все исполнения по строкам. С `--blind` системы подписаны A, B, C… в случайном порядке, ключ — в `key.json`.
+
+Без распознавателя (`--asr none`) останутся метрики звучания и страница для прослушивания. Без `--memory` (до записи своих дублей) расстояния будут в сырых единицах.
+
+**Как решать:**
+- песенная модель лучше по WER и слепому прослушиванию, без «пения» и остатков музыки → берём её движком режима чтения, а память исполнений и «голос дня» ставим сверху;
+- хуже по ударениям или ритму → остаёмся на TTS-ядре GSD.
+
+Живой режим и дуплекс в любом случае остаются за GSD.
+
+## 7. Регрессия по чекпоинтам
 
 Запускайте `evaluate_gsd.py` на фиксированном наборе (`--seed 0 --n-texts 50`) для каждого сохранённого чекпоинта. Сводки складывайте в одну таблицу по шагам. Обучение останавливается, когда WER и `variability_ratio` перестают улучшаться, а не по числу шагов.
