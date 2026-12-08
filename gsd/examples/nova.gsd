@@ -18,6 +18,7 @@ voice Nova {
     codec: "pocket:english";         # Mimi-VAE из Pocket TTS: 24 кГц, 12.5 Гц, 32 измерения
     guidance: 1.5;
     language: auto;                  # ru | uk | auto
+    novelty: 0.5;                    # память исполнений (voices/nova.history.jsonl): ни одна фраза не звучит как раньше
 }
 
 Nova.speak("Привет! Я *Нова*. Сегодня я говорю чуть иначе, чем вчера.", output: "out/hello.wav");

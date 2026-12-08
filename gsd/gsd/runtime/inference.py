@@ -8,6 +8,9 @@
         play(chunk)
     session.say("Привіт! Як справи?", language="uk")               # a ru+uk model: same voice, Ukrainian
 
+    memory = RenditionMemory("voices/me.history.jsonl")            # never the same twice, across days
+    session = SpeechSession(synth, dna, renditions=memory)
+
 ``language``: a code from ``model.languages``, or ``"auto"``/None — detected from the letters of the
 text (і ї є ґ -> uk, ы э ъ ё -> ru); a session falls back to the language of its previous utterance.
 """
@@ -25,6 +28,7 @@ import torch
 from gsd.audio import load_audio, resample
 from gsd.conversation.speech_memory import PARTNER, SELF, MemoryBank
 from gsd.model import GenerationState, GSDModel, load_model
+from gsd.voice.novelty import RenditionMemory, audio_fingerprint
 
 
 # ----------------------------------------------------------------------------------------------
@@ -293,6 +297,43 @@ class GSDSynthesizer:
 
 
 # ----------------------------------------------------------------------------------------------
+# Never the same twice
+# ----------------------------------------------------------------------------------------------
+
+RETRY_BOOST = 0.15  # every further attempt widens the phrase and word latents by 15 % ...
+MAX_BOOST = 1.6  # ... up to 1.6x
+
+
+def is_fixed(var: Variation) -> bool:
+    return var.utt <= 0 and var.word <= 0 and var.frame <= 0
+
+
+@torch.no_grad()
+def generate_novel(synth: GSDSynthesizer, text: str, renditions: RenditionMemory, attempts: int = 3, **kwargs):
+    """Generate ``text`` so that it does not sound like any rendition of it that ``renditions`` remembers.
+
+    Up to ``attempts`` generations; each further one draws new noise with the phrase and word latents
+    wider (a fixed ``seed`` moves on too, otherwise it would repeat itself). The first acceptable one is
+    kept (see ``RenditionMemory.pick``) and remembered. Returns (latents, state, wav, novelty)."""
+    var = Variation.parse(kwargs.pop("variation", "natural"))
+    seed = kwargs.pop("seed", None)
+    tried = []
+    for k in range(max(1, int(attempts))):
+        f = min(1.0 + RETRY_BOOST * k, MAX_BOOST)
+        v = replace(var, utt=var.utt * f, word=var.word * f) if k else var
+        latents, gs = synth.generate_latents(text, variation=v, seed=None if seed is None else seed + k, **kwargs)
+        wav = synth.decode(latents)[0]
+        fp = audio_fingerprint(wav, synth.sample_rate)
+        tried.append((latents, gs, wav, fp))
+        if renditions.acceptable(text, fp):
+            break
+    latents, gs, wav, fp = tried[renditions.pick(text, [t[3] for t in tried])]
+    novelty = renditions.novelty(text, fp)
+    renditions.add(text, fp)
+    return latents, gs, wav, novelty
+
+
+# ----------------------------------------------------------------------------------------------
 # Persistent conversation session
 # ----------------------------------------------------------------------------------------------
 
@@ -303,7 +344,11 @@ class SpeechSession:
     - z_conv (mood/manner) is drawn once and kept;
     - the dynamic state S is carried from the end of one utterance to the start of the next;
     - every utterance (own and heard) is compressed into the speech memory;
-    - ``set_state(energy=..., f0_level=...)`` steers the state (it drifts, it does not jump).
+    - ``set_state(energy=..., f0_level=...)`` steers the state (it drifts, it does not jump);
+    - with ``renditions`` (a ``RenditionMemory``), a phrase never sounds like it did before: up to
+      ``attempts`` generations until one is far enough from every remembered rendition of the same text
+      (reading mode); ``say_stream`` cannot take back what was played, it only remembers.
+      ``last_novelty``: distance of the last rendition to the closest earlier one (inf: first time).
     """
 
     def __init__(
@@ -315,6 +360,8 @@ class SpeechSession:
         use_memory: bool = True,
         seed: Optional[int] = None,
         language: Optional[str] = None,
+        renditions: Optional[RenditionMemory] = None,
+        attempts: int = 3,
     ):
         self.synth = synth
         self.model = synth.model
@@ -324,6 +371,9 @@ class SpeechSession:
         self.continuity = continuity
         self.use_memory = use_memory
         self.seed = seed
+        self.renditions = renditions
+        self.attempts = max(1, int(attempts))
+        self.last_novelty: Optional[float] = None
         self.steer: dict = {}
         self.reset()
 
@@ -375,23 +425,37 @@ class SpeechSession:
         if self.use_memory and latents is not None and latents.shape[1] > 0:
             self.bank.add(self.model.compress_utterance(latents, role=SELF))
 
-    @torch.no_grad()
-    def say_latents(self, text: str, **kwargs) -> torch.Tensor:
-        args = self._kwargs(text, kwargs.pop("language", None))
-        args.update(kwargs)
-        latents, gs = self.synth.generate_latents(text, **args)
-        self._finish(text, latents, gs)
-        return latents
+    def _remembers(self, args: dict) -> bool:
+        """Does this utterance go through the rendition memory? (It needs audio; fixed variation repeats
+        by design.)"""
+        return (self.renditions is not None and self.synth.backend is not None
+                and not is_fixed(Variation.parse(args.get("variation"))))
 
     @torch.no_grad()
+    def _render(self, text: str, kwargs: dict, need_wav: bool):
+        args = self._kwargs(text, kwargs.pop("language", None))
+        args.update(kwargs)
+        self.last_novelty = None
+        if self._remembers(args):
+            latents, gs, wav, self.last_novelty = generate_novel(self.synth, text, self.renditions, self.attempts, **args)
+        else:
+            latents, gs = self.synth.generate_latents(text, **args)
+            wav = self.synth.decode(latents)[0] if need_wav else None
+        self._finish(text, latents, gs)
+        return latents, wav
+
+    def say_latents(self, text: str, **kwargs) -> torch.Tensor:
+        return self._render(text, kwargs, need_wav=False)[0]
+
     def say(self, text: str, **kwargs) -> np.ndarray:
-        return self.synth.decode(self.say_latents(text, **kwargs))[0]
+        return self._render(text, kwargs, need_wav=True)[1]
 
     @torch.no_grad()
     def say_stream(self, text: str, **kwargs) -> Iterator[np.ndarray]:
         args = self._kwargs(text, kwargs.pop("language", None))
         args.update(kwargs)
         frames: list[torch.Tensor] = []
+        chunks: list[np.ndarray] = []
         final: dict = {}
 
         def on_state(gs, info):
@@ -400,11 +464,18 @@ class SpeechSession:
             else:
                 final["gs"] = gs
 
-        yield from self.synth.stream(text, on_state=on_state, **args)
+        for chunk in self.synth.stream(text, on_state=on_state, **args):
+            chunks.append(chunk)
+            yield chunk
         gs = final.get("gs")
         if gs is not None:
             lat = self.model.denormalize(torch.cat(frames, dim=1)) if frames else None
             self._finish(text, lat, gs)
+        self.last_novelty = None
+        if chunks and self._remembers(args):  # already played: remember it, nothing to choose
+            fp = audio_fingerprint(np.concatenate([np.asarray(c).reshape(-1) for c in chunks]), self.synth.sample_rate)
+            self.last_novelty = self.renditions.novelty(text, fp)
+            self.renditions.add(text, fp)
 
     @torch.no_grad()
     def hear(self, wav: Union[np.ndarray, str, Path], sample_rate: Optional[int] = None) -> None:

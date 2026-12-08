@@ -11,6 +11,14 @@ Used to compare Track A (Pocket TTS) and GSD on the same texts with the same ASR
     # identity and latent variability (in the latent space of --codec, normalised like GSD's training data):
         --codec pocket:english --latent-stats 'data/ru/gsd/train_latent_stats*.json' \
         --speaker-encoder runs/latent_spk/latest.pt --reference me.wav
+    # near repeats in units of your own take-to-take spread (scripts/novelty.py calibrate):
+        --memory voices/me.history.jsonl
+
+Near repeats: every rendition gets an ``audio_fingerprint`` (intonation, loudness, pauses, tempo, voice
+of the moment). ``min_pair_distance`` is the distance of the two most similar renditions of a text,
+``near_repeat_rate`` the share of rendition pairs closer than ``--novelty`` — with a calibrated
+``--memory`` in units of your spread (1.0 = as different as two of your takes), else in raw units.
+``identity_z`` (calibrated memory only): how far the voice of the moment is from your real takes.
 
 File names: ``<line>_<rendition>.wav`` or ``<line>.wav``, where <line> is the 0-based line of --texts
 (zero padding allowed) — the naming of ``synthesize.py --renditions`` and ``pocket_track_a.py generate``.
@@ -36,6 +44,7 @@ from _common import pick_device
 from gsd.audio import load_audio
 from gsd.evaluation.metrics import cer, duration_cv, f0_statistics, pairwise_variability, speaker_similarity, wer
 from gsd.text.tokenizer import normalize_text, strip_stress
+from gsd.voice.novelty import RenditionMemory, audio_fingerprint, pairwise_distances
 from gsd.voice.prosody_engine import extract_prosody
 
 NAME = re.compile(r"^(\d+)(?:_(\d+))?$")
@@ -63,6 +72,8 @@ def main(argv=None) -> int:
     ap.add_argument("--speaker-encoder", default=None, help="latent_spk checkpoint (needs --codec, --latent-stats)")
     ap.add_argument("--reference", nargs="*", default=[], help="real recordings of the target voice")
     ap.add_argument("--max-dtw-frames", type=int, default=250)
+    ap.add_argument("--memory", default=None, help="calibrated memory (scripts/novelty.py calibrate): units, identity")
+    ap.add_argument("--novelty", type=float, default=0.5, help="pairs closer than this count as near repeats")
     ap.add_argument("--out", default="eval/wavs")
     ap.add_argument("--device", default=None)
     args = ap.parse_args(argv)
@@ -126,11 +137,15 @@ def main(argv=None) -> int:
     if spk is not None and args.reference:
         e_ref = np.mean([embedding(latents(load_audio(r, codec_sr)[0])) for r in args.reference], axis=0)
 
+    memory = RenditionMemory(args.memory) if args.memory else None
+    scale = memory.scale if memory is not None else 1.0
+    calibrated = memory is not None and memory.calibrated
+    near_pairs = all_pairs = 0
     clip = args.max_dtw_frames
     per_text = []
     for i in sorted(files):
         text = texts[i]
-        durs, hyps, contours, f0_rows, lats, embs = [], [], [], [], [], []
+        durs, hyps, contours, f0_rows, lats, embs, fps = [], [], [], [], [], [], []
         for fn in files[i]:
             wav, sr = load_audio(fn, codec_sr)
             durs.append(len(wav) / sr)
@@ -138,6 +153,7 @@ def main(argv=None) -> int:
             v = pros["vuv"] > 0.5
             contours.append(pros["logf0"][v] - pros["logf0"][v].mean() if v.sum() > 5 else pros["logf0"][:0])
             f0_rows.append(f0_statistics(pros["logf0"], pros["vuv"]))
+            fps.append(audio_fingerprint(wav, sr, prosody=pros))
             if asr is not None:
                 hyps.append(asr(wav, sr, languages[i]))
             if backend is not None:
@@ -149,6 +165,14 @@ def main(argv=None) -> int:
                      "duration_cv": duration_cv(durs)}
         row["f0_variability"] = pairwise_variability([c[: clip * 4] for c in contours if len(c)])
         row["f0"] = {k: nanmean([f[k] for f in f0_rows]) for k in f0_rows[0]}
+        pair_d = pairwise_distances(fps, scale)
+        if pair_d:
+            row["min_pair_distance"] = min(pair_d)
+            row["near_repeats"] = sum(d < args.novelty for d in pair_d) / len(pair_d)
+            near_pairs += sum(d < args.novelty for d in pair_d)
+            all_pairs += len(pair_d)
+        if calibrated:
+            row["identity_z"] = nanmean([memory.identity_distance(fp) for fp in fps])
         if lats:
             row["latent_variability"] = pairwise_variability([x[:clip].numpy() for x in lats])
         if hyps:
@@ -171,13 +195,17 @@ def main(argv=None) -> int:
         "wer": nanmean([r.get("wer") for r in per_text]),
         "cer": nanmean([r.get("cer") for r in per_text]),
         "speaker_sim": nanmean([r.get("speaker_sim") for r in per_text]),
+        "min_pair_distance": nanmean([r.get("min_pair_distance") for r in per_text]),
+        "near_repeat_rate": near_pairs / all_pairs if all_pairs else float("nan"),
+        "identity_z": nanmean([r.get("identity_z") for r in per_text]),
+        "novelty_units": "calibrated" if calibrated else "raw",
     }
     langs = sorted({r["language"] for r in per_text})
     if len(langs) > 1:
         for lang in langs:
             rows = [r for r in per_text if r["language"] == lang]
             summary[f"texts[{lang}]"] = len(rows)
-            for key in ("wer", "cer", "speaker_sim", "duration_cv", "latent_variability"):
+            for key in ("wer", "cer", "speaker_sim", "duration_cv", "latent_variability", "min_pair_distance"):
                 summary[f"{key}[{lang}]"] = nanmean([r.get(key) for r in rows])
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

@@ -3,7 +3,7 @@
 > PenGPT: не хранить буквы — обучиться писать.
 > **GSD: не хранить звучание слов — обучиться говорить.**
 
-GSD — генератор речи, который каждые 80 мс порождает непрерывный латентный кадр аудио (Mimi-VAE, 24 кГц). Кадр зависит от текста, контекста разговора, постоянной идентичности голоса (**Voice DNA**) и **состояния говорящего**, которое непрерывно меняется. Голос всегда тот же, а исполнение каждый раз своё: случайность заложена на четырёх уровнях — разговор, фраза, слово, кадр.
+GSD — генератор речи, который каждые 80 мс порождает непрерывный латентный кадр аудио (Mimi-VAE, 24 кГц). Кадр зависит от текста, контекста разговора, постоянной идентичности голоса (**Voice DNA**) и **состояния говорящего**, которое непрерывно меняется. Голос всегда тот же, а исполнение каждый раз своё: случайность заложена на четырёх уровнях — разговор, фраза, слово, кадр. Все уровни непрерывные, без меню из тегов, поэтому вариантов бесконечно много. Память исполнений проверяет на слух, что фраза не звучит так же, как раньше, даже через неделю ([01_ARCHITECTURE](docs/01_ARCHITECTURE.md), раздел 12).
 
 Языки: **русский и украинский** — одна модель, один голос на обоих языках. Английский — для вспомогательных данных.
 
@@ -62,7 +62,8 @@ python scripts/align.py data/ru/train.jsonl data/ru/train_aligned.jsonl --device
 python scripts/extract_features.py data/ru/train_aligned.jsonl --out data/ru/gsd --name train --codec pocket:english --device cuda
 python scripts/train.py --config configs/small.yaml
 python scripts/synthesize.py --checkpoint runs/gsd_small_ru/latest.pt --codec pocket:english \
-    --reference ref.wav --text "Привет! Сегодня я говорю чуть иначе, чем вчера." --renditions 3 --out out
+    --reference ref.wav --text "Привет! Сегодня я говорю чуть иначе, чем вчера." --renditions 3 --out out \
+    --history voices/me.history.jsonl     # каждое исполнение не похоже на прежние, и между запусками тоже
 ```
 
 Колонки parquet, форматы других наборов и украинский конвейер — в [03_DATA](docs/03_DATA.md).
@@ -74,7 +75,7 @@ voice Nova {
     identity: persistent;  generation: stochastic;  context: semantic + acoustic;
     continuity: continuous;  variation: adaptive;  articulation: contextual;  streaming: full_duplex;
     dna: "voices/nova.pt";  model: "runs/gsd_small_ru_uk/latest.pt";  codec: "pocket:english";
-    language: auto;
+    language: auto;  novelty: 0.5;     # память исполнений: voices/nova.history.jsonl
 }
 Nova.speak("Привет! Я *Нова*.", output: "out/hello.wav");
 Nova.speak("Привіт! Я *Нова*.", output: "out/hello_uk.wav");
@@ -91,7 +92,7 @@ DSL, Python API и протокол сервера — [07_LANGUAGE_INTEGRATION]
 
 | | |
 |---|---|
-| [01_ARCHITECTURE](docs/01_ARCHITECTURE.md) | идея, математика, семь компонентов → модули, языки |
+| [01_ARCHITECTURE](docs/01_ARCHITECTURE.md) | идея, математика, семь компонентов → модули, языки, неповторяемость |
 | [02_ROADMAP](docs/02_ROADMAP.md) | фазы с критериями выхода, железо, развилки |
 | [03_DATA](docs/03_DATA.md) | корпуса, лицензии, форматы, конвейер подготовки, украинский |
 | [04_MODELS](docs/04_MODELS.md) | опорные модели, каталог, вспомогательные модели по языкам |

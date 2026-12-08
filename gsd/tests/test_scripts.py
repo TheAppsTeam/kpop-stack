@@ -104,6 +104,17 @@ def test_synthesize_and_evaluate(pipeline, tmp_path):
         "--text", "раз", "два", "--session", "--out", str(tmp_path / "sess"),
     ]) == 0
     assert (tmp_path / "sess" / "session.wav").exists()
+    # never the same twice, across runs: the second run must sound unlike the renditions of the first
+    hist = tmp_path / "me.history.jsonl"
+    for run in range(2):
+        assert script("synthesize").main([
+            "--checkpoint", str(ckpt), "--codec", f"gsd:{codec}", "--voice", str(tmp_path / "v.pt"),
+            "--text", "привет мир", "--renditions", "2", "--seed", "0", "--history", str(hist),
+            "--novelty", "0.001", "--out", str(tmp_path / f"hist{run}"),
+        ]) == 0
+    rep = json.load(open(tmp_path / "hist1" / "report.json"))
+    assert len(hist.read_text(encoding="utf-8").splitlines()) == 4
+    assert all(r["novelty"] is not None and r["novelty"] > 0.001 for r in rep)  # same seeds, yet no repeat
     ev = tmp_path / "eval"
     assert script("evaluate_gsd").main([
         "--checkpoint", str(ckpt), "--manifest", str(manifest), "--codec", f"gsd:{codec}",
@@ -131,6 +142,7 @@ def test_synthesize_and_evaluate(pipeline, tmp_path):
     s = json.load(open(ew / "report.json"))["summary"]
     assert s["texts"] == 1 and s["renditions"] == 2
     assert np.isfinite(s["latent_variability"]) and np.isfinite(s["speaker_sim"]) and np.isfinite(s["duration_cv"])
+    assert np.isfinite(s["min_pair_distance"]) and 0.0 <= s["near_repeat_rate"] <= 1.0 and s["novelty_units"] == "raw"
 
 
 def test_registries_and_recording_plan(tmp_path, capsys):

@@ -27,6 +27,7 @@ voice Nova {
     codec: "pocket:english";         # Mimi-VAE: кодирует любой язык
     language: auto;                  # ru | uk | auto
     guidance: 1.5;
+    novelty: 0.5;                    # не ближе половины вашего разброса ни к одному прежнему исполнению
 }
 
 Nova.speak("Привет! Я *Нова*.", output: "out/hello.wav");
@@ -68,6 +69,9 @@ python scripts/run_voice.py examples/nova.gsd --language uk --transcribe hf:open
 | `seed` | число | фиксирует случайность сессии |
 | `guidance` | число | CFG; 1 — выключено (быстрее), 1.5 — обычно |
 | `flow_steps` | число | шаги flow-головы; меньше — быстрее |
+| `history` | строка или `none` | файл памяти исполнений ([01](01_ARCHITECTURE.md), раздел 12). По умолчанию у `identity: persistent` — рядом с `dna` (`voices/nova.pt` → `voices/nova.history.jsonl`); `none` выключает |
+| `novelty` | число, 0.5 | насколько новое исполнение должно отличаться от каждого прежнего того же текста; в единицах вашего разброса после `scripts/novelty.py calibrate`, до калибровки — в сырых единицах отпечатка |
+| `attempts` | число, 3 | сколько генераций можно потратить, чтобы найти новое исполнение (режим чтения; живой режим только запоминает) |
 
 ### Вызовы
 
@@ -133,6 +137,18 @@ for chunk in session.say_stream("А теперь по-русски.", language="
     ...                                                # куски по 80 мс, float32, synth.sample_rate
 session.hear(partner_wav, 16000)                       # реплика собеседника — в память
 session.reset()                                        # новый разговор: новая «манера», пустая память
+```
+
+Память исполнений: одна фраза никогда не звучит как раньше, в том числе после перезапуска:
+
+```python
+from gsd.voice.novelty import RenditionMemory
+
+memory = RenditionMemory("voices/me.history.jsonl", min_distance=0.5)   # калибровка: scripts/novelty.py calibrate
+session = SpeechSession(synth, dna, renditions=memory, attempts=3)
+for _ in range(3):
+    session.say("Доброе утро!")
+    print(session.last_novelty)                        # inf в первый раз, дальше — расстояние до ближайшего прежнего
 ```
 
 Без сессии, по одной фразе: `synth.synthesize(text, voice=dna, variation="natural", language="uk", seed=1)`.

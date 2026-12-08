@@ -9,6 +9,8 @@ What is measured (docs/06_EVALUATION.md has the targets):
   intelligibility  WER/CER of an external ASR on decoded audio (--asr) and/or CER of the latent recogniser
   identity         cosine similarity of latent speaker embeddings, generated vs real (same speaker)
   aliveness        variability of renditions of the same text: latent DTW, F0-contour DTW, duration CV;
+  never the same   near repeats: distance of the two most similar renditions of a text and the share of
+                   pairs closer than --novelty (audio fingerprints; units of your spread with --memory);
                    ratio to real renditions where the manifest has groups (~1 human-like, <<1 robotic, >>1 chaotic)
   dynamics         autocorrelation time of the dynamic state (should be seconds, not frames)
   distribution     MMD between utterance-level latent statistics of generated and real speech
@@ -51,6 +53,7 @@ from gsd.runtime.inference import GSDSynthesizer
 from gsd.text.tokenizer import normalize_text, strip_stress
 from gsd.training.aux_models import load_aux_checkpoint
 from gsd.training.dataset import load_latents, read_manifests, record_root, resolve_path
+from gsd.voice.novelty import RenditionMemory, audio_fingerprint, pairwise_distances
 
 
 def plain(text: str) -> str:
@@ -83,6 +86,8 @@ def main(argv=None) -> int:
     ap.add_argument("--guidance", type=float, default=1.5)
     ap.add_argument("--flow-steps", type=int, default=None)
     ap.add_argument("--max-dtw-frames", type=int, default=250, help="DTW cost grows quadratically")
+    ap.add_argument("--memory", default=None, help="calibrated memory (scripts/novelty.py calibrate): units")
+    ap.add_argument("--novelty", type=float, default=0.5, help="pairs closer than this count as near repeats")
     ap.add_argument("--out", default="eval")
     ap.add_argument("--device", default=None)
     ap.add_argument("--seed", type=int, default=0)
@@ -147,6 +152,10 @@ def main(argv=None) -> int:
         f.writelines(lang_of(records[i]) + "\n" for i in chosen)
     per_text, gen_feats, real_feats = [], [], []
     tot_compute = tot_audio = 0.0
+    memory = RenditionMemory(args.memory) if args.memory else None
+    scale = memory.scale if memory is not None else 1.0
+    calibrated = memory is not None and memory.calibrated
+    near_pairs = all_pairs = 0
     for n, i in enumerate(chosen):
         r = records[i]
         text = r["transcript"]
@@ -158,7 +167,7 @@ def main(argv=None) -> int:
             voice = model.voice_embedding(ref_lat[None].to(device), None, None, 1)[0]
         real = real_latents(i)
         real_feats.append(utt_features(norm(real)))
-        gens, states, durs, f0_contours, hyps = [], [], [], [], []
+        gens, states, durs, f0_contours, hyps, fps = [], [], [], [], [], []
         f0_rows = []
         for k in range(args.renditions):
             traj = []
@@ -184,6 +193,7 @@ def main(argv=None) -> int:
                 v = pros["vuv"] > 0.5
                 f0_contours.append(pros["logf0"][v] - pros["logf0"][v].mean() if v.sum() > 5 else pros["logf0"][:0])
                 f0_rows.append(f0_statistics(pros["logf0"], pros["vuv"]))
+                fps.append(audio_fingerprint(wav, synth.sample_rate, prosody=pros))
                 if asr is not None:
                     hyps.append(asr(wav, synth.sample_rate, lang))
                 if k == 0:
@@ -202,6 +212,12 @@ def main(argv=None) -> int:
             real_r = [norm(real_latents(j))[:clip].numpy() for j in by_group[str(group)][: args.renditions]]
             row["real_latent_variability"] = pairwise_variability(real_r)
             row["variability_ratio"] = row["latent_variability"] / (row["real_latent_variability"] + 1e-9)
+        pair_d = pairwise_distances(fps, scale)
+        if pair_d:
+            row["min_pair_distance"] = min(pair_d)
+            row["near_repeats"] = sum(d < args.novelty for d in pair_d) / len(pair_d)
+            near_pairs += sum(d < args.novelty for d in pair_d)
+            all_pairs += len(pair_d)
         if hyps:
             ref = plain(text)
             row["asr"] = hyps
@@ -241,6 +257,9 @@ def main(argv=None) -> int:
         "speaker_sim": nanmean([r.get("speaker_sim") for r in per_text]),
         "state_tau_s": nanmean([r.get("state_tau_s") for r in per_text]),
         "length_ratio": nanmean([np.mean(r["gen_s"]) / max(r["real_s"], 1e-6) for r in per_text]),
+        "min_pair_distance": nanmean([r.get("min_pair_distance") for r in per_text]),
+        "near_repeat_rate": near_pairs / all_pairs if all_pairs else float("nan"),
+        "novelty_units": "calibrated" if calibrated else "raw",
     }
     if len(gen_feats) >= 4 and len(real_feats) >= 4:
         summary["mmd_utterance"] = mmd_rbf(np.stack(gen_feats), np.stack(real_feats))

@@ -15,6 +15,10 @@ GSD voices are declared, not configured::
         model: "runs/gsd/latest.pt";
         codec: "pocket:english";       # Mimi-VAE of Pocket TTS: encodes any language
         language: auto;                # ru | uk | auto (from the letters of the text) — a ru+uk model
+        history: "voices/nova.history.jsonl";  # memory of renditions: never the same twice (default:
+                                       # next to dna for a persistent identity; none = off)
+        novelty: 0.5;                  # how different from every earlier rendition (units of your spread)
+        attempts: 3;                   # generations allowed to get there (reading mode)
     }
 
     Nova.speak("Привет! Я *Нова*.", output: "hello.wav");
@@ -54,7 +58,8 @@ ALLOWED = {
     "articulation": {"contextual", "incremental"},
     "streaming": {"full_duplex", "half_duplex", "none"},
 }
-FREE_FIELDS = {"dna", "reference", "model", "codec", "language", "device", "seed", "guidance", "flow_steps"}
+FREE_FIELDS = {"dna", "reference", "model", "codec", "language", "device", "seed", "guidance", "flow_steps",
+               "history", "novelty", "attempts"}
 
 
 @dataclass
@@ -76,8 +81,15 @@ class VoiceSpec:
     seed: Optional[int] = None
     guidance: float = 1.0
     flow_steps: Optional[int] = None
+    history: Optional[str] = None
+    novelty: float = 0.5
+    attempts: int = 3
 
     def validate(self) -> "VoiceSpec":
+        if isinstance(self.novelty, bool) or not isinstance(self.novelty, (int, float)) or self.novelty < 0:
+            raise ValueError(f"voice {self.name}: 'novelty: {self.novelty}' must be a number >= 0")
+        if isinstance(self.attempts, bool) or not isinstance(self.attempts, int) or self.attempts < 1:
+            raise ValueError(f"voice {self.name}: 'attempts: {self.attempts}' must be a whole number >= 1")
         if self.language is not None and not re.fullmatch(r"auto|[a-z]{2,3}", str(self.language)):
             raise ValueError(f"voice {self.name}: 'language: {self.language}' must be 'auto' or a code like ru, uk")
         for key, allowed in ALLOWED.items():
@@ -95,6 +107,18 @@ class VoiceSpec:
     @property
     def effective_variation(self) -> Union[str, float]:
         return "fixed" if self.generation == "deterministic" else self.variation
+
+    @property
+    def history_path(self) -> Optional[str]:
+        """Where the memory of renditions lives: ``history``, or next to ``dna`` for a persistent identity;
+        None when switched off (``history: none``)."""
+        if self.history is not None:
+            return None if str(self.history).lower() in ("none", "off") else str(self.history)
+        if self.identity == "persistent" and self.dna:
+            from gsd.voice.novelty import history_path_for
+
+            return str(history_path_for(self.dna))
+        return None
 
 
 @dataclass
@@ -305,7 +329,9 @@ class Voice:
     def session(self):
         if self._session is None:
             from gsd.runtime.inference import SpeechSession
+            from gsd.voice.novelty import RenditionMemory
 
+            path = self.spec.history_path
             self._session = SpeechSession(
                 self.synth,
                 self.dna,
@@ -314,6 +340,8 @@ class Voice:
                 use_memory="acoustic" in self.spec.context,
                 seed=self.spec.seed,
                 language=self.spec.language,
+                renditions=RenditionMemory(path, min_distance=float(self.spec.novelty)) if path else None,
+                attempts=self.spec.attempts,
             )
         return self._session
 
