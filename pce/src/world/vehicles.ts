@@ -1,0 +1,53 @@
+// Vehicle generators: a vehicle is a small set of parametric parts, posed every frame.
+import type { Vec3 } from '../core/math.ts';
+import type { VehicleDesc } from '../psl/compile.ts';
+import { MAT, obj, type Obj } from './object.ts';
+
+type Part = [Obj['mesh'], Vec3, Vec3, Vec3 | 'body' | 'glass', number?, number?];
+
+const GLASS: Vec3 = [0.02, 0.025, 0.03];
+const TYRE: Vec3 = [0.02, 0.02, 0.02];
+
+function layout(v: VehicleDesc): Part[] {
+  const L = v.generator === 'truck' ? 7.5 : v.generator === 'suv' ? 4.9 : 4.6;
+  const W = v.generator === 'sedan' ? 1.8 : 2.0;
+  const H = v.generator === 'sedan' ? 0.6 : 0.85;
+  const wheelR = v.generator === 'sedan' ? 0.68 : 0.82;
+  const parts: Part[] = [];
+  if (v.generator === 'truck') {
+    parts.push(['box', [0, 1.1, 2.6], [W, 1.6, 2.0], 'body']);
+    parts.push(['box', [0, 1.75, 2.9], [W * 0.92, 0.7, 1.2], 'glass']);
+    parts.push(['box', [0, 1.6, -1.0], [W + 0.2, 2.6, 5.0], [0.55, 0.55, 0.57]]);
+  } else {
+    parts.push(['box', [0, 0.35 + H / 2, 0], [W, H, L], 'body']);
+    const cabH = v.generator === 'suv' ? 0.75 : 0.55;
+    parts.push(['box', [0, 0.35 + H + cabH / 2, -0.25], [W * 0.88, cabH, L * (v.generator === 'suv' ? 0.62 : 0.5)], 'glass']);
+  }
+  for (const sx of [-1, 1])
+    for (const z of [L * 0.32, -L * 0.32]) parts.push(['wheel', [sx * (W / 2 - 0.08), wheelR / 2, z], [0.3, wheelR, wheelR], TYRE]);
+  for (const sx of [-1, 1]) {
+    parts.push(['sphere', [sx * W * 0.33, 0.35 + H * 0.6, L / 2 + 0.02], [0.32, 0.16, 0.08], [1, 0.95, 0.85], MAT.glossy, 10]);
+    parts.push(['box', [sx * W * 0.36, 0.35 + H * 0.65, -L / 2 - 0.02], [0.36, 0.12, 0.04], [0.9, 0.05, 0.03], MAT.glossy, 5]);
+  }
+  return parts;
+}
+
+/** World-space parts of a vehicle at its current position and heading. */
+export function poseVehicle(v: VehicleDesc, at: Vec3, heading: number): Obj[] {
+  const c = Math.cos(heading), s = Math.sin(heading);
+  const bodyMat = MAT[v.material];
+  return layout(v).map(([mesh, p, size, color, mat, emissive]) => {
+    const wp: Vec3 = [at[0] + c * p[0] + s * p[2], at[1] + p[1], at[2] - s * p[0] + c * p[2]];
+    const col = color === 'body' ? v.color : color === 'glass' ? GLASS : color;
+    const m = mat ?? (color === 'body' ? bodyMat : color === 'glass' ? MAT.glossy : MAT.matte);
+    return obj(mesh, wp, size, col, m, emissive ?? 0, heading);
+  });
+}
+
+/** Vehicles drive along the main road (+Z) and wrap around at the end of the world. */
+export function vehiclePosition(v: VehicleDesc, area: number, t: number): Vec3 {
+  const half = area / 2;
+  const travelled = v.start_offset + (v.speed / 3.6) * t;
+  const z = ((((travelled + half * 0.9) % area) + area) % area) - half;
+  return [v.lane, 0, z];
+}

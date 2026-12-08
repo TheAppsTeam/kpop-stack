@@ -21,6 +21,7 @@
   },
   "prettier": {},
   "eslintIgnore": [
+    "/pce",
     "/netlify/functions/server",
     "/node_modules",
     "/public/build",

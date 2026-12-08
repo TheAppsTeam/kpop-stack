@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PCE Studio</title>
+<style>
+  :root { --bg:#0d0f14; --panel:#151821; --line:#252a36; --text:#d7dbe4; --dim:#7d8597; --accent:#6aa8ff; --err:#ff6b6b; --warn:#f2c14e; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, sans-serif; }
+  body { display:grid; grid-template-rows:40px 1fr 96px; grid-template-columns:380px 1fr 240px; height:100vh; }
+  header { grid-column:1/4; display:flex; align-items:center; gap:14px; padding:0 14px; border-bottom:1px solid var(--line); }
+  header b { letter-spacing:.04em; }
+  header .dim, .dim { color:var(--dim); }
+  aside { background:var(--panel); overflow:auto; padding:10px; display:flex; flex-direction:column; gap:10px; }
+  aside.left { border-right:1px solid var(--line); }
+  aside.right { border-left:1px solid var(--line); }
+  h3 { margin:4px 0 0; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); font-weight:600; }
+  textarea { width:100%; background:#0b0d12; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:12px/1.5 ui-monospace, Menlo, monospace; resize:vertical; tab-size:4; }
+  #code { flex:1; min-height:300px; }
+  #patch { height:84px; }
+  button, select { background:#1f2430; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#0b0d12; border-color:var(--accent); font-weight:600; }
+  select { width:100%; }
+  #diags { margin:0; padding:0; list-style:none; font-size:12px; }
+  #diags li { padding:3px 6px; border-radius:4px; cursor:pointer; }
+  #diags li:hover { background:#1f2430; }
+  #diags .error { color:var(--err); } #diags .warning { color:var(--warn); }
+  main { position:relative; overflow:hidden; background:#000; }
+  canvas { width:100%; height:100%; display:block; }
+  #hud { position:absolute; left:10px; top:10px; font:11px ui-monospace, monospace; background:#000a; padding:6px 8px; border-radius:6px; white-space:pre; pointer-events:none; }
+  #fatal { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:40px; color:var(--dim); }
+  footer { grid-column:1/4; border-top:1px solid var(--line); display:grid; grid-template-columns:auto 1fr; gap:12px; padding:10px 14px; align-items:center; background:var(--panel); }
+  .transport { display:flex; flex-direction:column; gap:6px; align-items:center; min-width:120px; }
+  #time { font:12px ui-monospace, monospace; }
+  .tracks { position:relative; display:flex; flex-direction:column; gap:4px; }
+  .track { position:relative; height:16px; background:#0b0d12; border-radius:4px; }
+  .track .seg { position:absolute; top:1px; bottom:1px; border-radius:3px; font-size:10px; padding:0 4px; overflow:hidden; white-space:nowrap; color:#0b0d12; }
+  #playhead { position:absolute; top:-4px; bottom:-4px; width:2px; background:#fff; pointer-events:none; }
+  #scrub { width:100%; margin:0; }
+  .row { display:flex; gap:6px; }
+  .row > * { flex:1; }
+  .stat { font:11px ui-monospace, monospace; white-space:pre; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <b>PCE Studio</b>
+  <span id="title" class="dim"></span>
+  <span class="dim">WebGPU · Preview</span>
+  <span style="flex:1"></span>
+  <span id="status" class="dim"></span>
+</header>
+
+<aside class="left">
+  <h3>Scene · PSL</h3>
+  <textarea id="code" spellcheck="false"></textarea>
+  <ul id="diags"></ul>
+  <h3>Patch (what the AI sends)</h3>
+  <textarea id="patch" spellcheck="false">environment { weather: snow, rain_intensity: 0.6 }
+camera { movement: orbit }</textarea>
+  <button id="applyPatch">Apply patch</button>
+</aside>
+
+<main>
+  <canvas id="view"></canvas>
+  <div id="hud"></div>
+  <div id="fatal"></div>
+</main>
+
+<aside class="right">
+  <h3>Style layer</h3>
+  <select id="style"><option value="">from scene</option></select>
+  <h3>Level of detail</h3>
+  <select id="lod">
+    <option value="scene">from scene quality</option>
+    <option value="adaptive">adaptive</option>
+    <option value="0">fixed 0 (sphere 20 tris)</option>
+    <option value="1">fixed 1 (80)</option>
+    <option value="2">fixed 2 (320)</option>
+    <option value="3">fixed 3 (1 280)</option>
+    <option value="4">fixed 4 (5 120)</option>
+    <option value="5">fixed 5 (20 480)</option>
+  </select>
+  <h3>Audio</h3>
+  <button id="audio">Enable sound</button>
+  <h3>Export</h3>
+  <button id="export" class="primary">Export WebM</button>
+  <h3>Stats</h3>
+  <div id="stats" class="stat"></div>
+</aside>
+
+<footer>
+  <div class="transport">
+    <div class="row"><button id="play">Pause</button></div>
+    <span id="time">00:00.0 / 00:00.0</span>
+  </div>
+  <div class="tracks" id="tracks">
+    <input id="scrub" type="range" min="0" max="1000" value="0">
+  </div>
+</footer>
+
+<script type="module" src="dist/pce.js"></script>
+</body>
+</html>
