@@ -68,12 +68,21 @@ def main(argv=None) -> int:
     ap.add_argument("--history", default=None, help="memory of renditions (.jsonl): never sound like before")
     ap.add_argument("--novelty", type=float, default=0.5, help="with --history: minimum distance to earlier renditions")
     ap.add_argument("--attempts", type=int, default=3, help="with --history: generations allowed per rendition")
+    ap.add_argument("--stress", default="none", choices=["none", "auto", "ruaccent", "ukrainian"],
+                    help="stress tool for the input text: as used for the training transcripts")
+    ap.add_argument("--lexicon", default=None, help="your stress corrections (word<TAB>stressed form)")
+    ap.add_argument("--no-expand", action="store_true", help="keep digits/abbreviations as written")
     ap.add_argument("--device", default=None)
     ap.add_argument("--no-ema", action="store_true")
     args = ap.parse_args(argv)
 
     device = pick_device(args.device)
     synth = GSDSynthesizer.from_checkpoint(args.checkpoint, codec=args.codec, device=device, use_ema=not args.no_ema)
+    synth.expand_numbers = not args.no_expand
+    if args.stress != "none" or args.lexicon:
+        from gsd.text.stress import Stresser
+
+        synth.stresser = Stresser(args.stress, args.lexicon)
     texts = list(args.text)
     if args.text_file:
         texts += [ln.strip() for ln in Path(args.text_file).read_text(encoding="utf-8").splitlines() if ln.strip()]

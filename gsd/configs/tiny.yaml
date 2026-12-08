@@ -5,6 +5,7 @@ model:
   n_layers: 3
   n_heads: 4
   text: {n_layers: 1, n_heads: 4, n_conv: 1, dropout: 0.0}
+  context_features: 15   # discourse features of words (gsd/text/context.py)
   voice: {dim: 32, hidden: 32, n_layers: 1}
   state: {dim: 16}
   hierarchy: {conv_dim: 4, utt_dim: 8, word_dim: 4, word_prior_layers: 1}

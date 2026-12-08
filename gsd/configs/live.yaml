@@ -5,6 +5,7 @@ model:
   n_layers: 10
   n_heads: 8
   text: {n_layers: 3, n_heads: 8, lookahead: 8}   # each symbol sees at most 8 symbols ahead
+  context_features: 15   # discourse features of words (gsd/text/context.py)
   flow: {width: 512, n_layers: 4}
 data:
   train_manifest: data/ru/gsd/train_gsd*.jsonl   # shards are concatenated

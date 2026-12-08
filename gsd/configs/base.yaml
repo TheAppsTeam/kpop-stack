@@ -7,6 +7,7 @@ model:
   n_heads: 12
   gradient_checkpointing: true
   text: {n_layers: 3, n_heads: 12, n_conv: 3}
+  context_features: 15   # discourse features of words (gsd/text/context.py)
   voice: {dim: 384, hidden: 384, n_layers: 3}
   state: {dim: 64}
   hierarchy: {conv_dim: 16, utt_dim: 32, word_dim: 8}

@@ -51,8 +51,8 @@ _REPLACEMENTS = {
 
 
 def normalize_text(text: str, lowercase: bool = True) -> str:
-    """Unicode/stress/quote normalisation. Numbers are left as digits: expand them beforehand
-    (e.g. with ``num2words(n, lang="ru")`` or ``lang="uk"``) if the training data spells numbers out."""
+    """Unicode/stress/quote normalisation. Numbers are left as digits: :mod:`gsd.text.numbers` expands
+    them (with case and gender) before tokenisation, in data preparation and at synthesis."""
     # combining acute after a vowel -> '+' before it; NFD first, so that a decomposed letter with its
     # own mark (ї = і + U+0308, ё = е + U+0308) followed by the accent is handled too
     text = unicodedata.normalize("NFD", text)

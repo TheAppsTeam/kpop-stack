@@ -8,6 +8,7 @@ model:
   n_heads: 8
   ffn_mult: 4.0
   text: {n_layers: 3, n_heads: 8, n_conv: 3, lookahead: null}
+  context_features: 15   # discourse features of words (gsd/text/context.py)
   voice: {dim: 256, hidden: 256, n_layers: 3}
   state: {dim: 64, probe_window: 12, train_noise: 0.02, infer_noise: 0.05, noise_tau_s: 2.0}
   hierarchy: {conv_dim: 16, utt_dim: 32, word_dim: 8, free_bits: 0.05}

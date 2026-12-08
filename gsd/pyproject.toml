@@ -24,9 +24,11 @@ data = ["huggingface_hub>=0.23", "pyarrow>=14", "transformers>=4.40", "sentencep
 # Mimi-VAE latents and Track A (Kyutai Pocket TTS)
 pocket = ["pocket-tts>=1.0"]
 # Russian text and ASR: stress (RUAccent), GigaAM (the PyPI release is old: v3 models come from the repository)
-ru = ["ruaccent>=1.5", "gigaam @ git+https://github.com/salute-developers/GigaAM"]
-# Ukrainian text: stress (ukrainian-word-stress, downloads Stanza models on first use), numbers in words
-uk = ["ukrainian-word-stress>=1.0", "num2words>=0.5"]
+ru = ["ruaccent>=1.5", "gigaam @ git+https://github.com/salute-developers/GigaAM",
+      "pymorphy3>=2.0", "pymorphy3-dicts-ru"]
+# Ukrainian text: stress (ukrainian-word-stress, downloads Stanza models on first use); the dictionary
+# gives numbers the gender of their noun (gsd/text/numbers.py: "дві книги", "два столи")
+uk = ["ukrainian-word-stress>=1.0", "pymorphy3>=2.0", "pymorphy3-dicts-uk"]
 # evaluation with Whisper / CTC recognisers
 eval = ["transformers>=4.40"]
 # microphone and speaker: recording your voice, live conversation

@@ -6,6 +6,7 @@ model:
   n_heads: 12
   gradient_checkpointing: true
   text: {n_layers: 3, n_heads: 12, lookahead: 8}
+  context_features: 15   # discourse features of words (gsd/text/context.py)
   voice: {dim: 384, hidden: 384}
   flow: {width: 768, n_layers: 4}
   duplex: true

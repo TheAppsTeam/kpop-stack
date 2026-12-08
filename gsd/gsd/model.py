@@ -161,6 +161,13 @@ class GSDModel(nn.Module):
         )
         self.lung = LungReservoir()
         self.state_rho = rho_from_timescale(cfg.state.noise_tau_s, cfg.frame_rate)
+        # discourse features -> word and token features; zero at start, created last so that adding
+        # them leaves the initialisation of every other module unchanged
+        self.context_proj = None
+        if cfg.context_features > 0:
+            self.context_proj = nn.Linear(cfg.context_features, d)
+            nn.init.zeros_(self.context_proj.weight)
+            nn.init.zeros_(self.context_proj.bias)
 
     # ==========================================================================================
     # Latent space
@@ -199,10 +206,17 @@ class GSDModel(nn.Module):
         hint_mask: Optional[torch.Tensor] = None,
         lookahead: Optional[int] = -1,
         lang_ids: Optional[torch.Tensor] = None,
+        word_context: Optional[torch.Tensor] = None,
     ):
+        """word_context: (B, W, context_features) discourse features (gsd.text.context), optional."""
         lang = self.lang_text(lang_ids) if self.lang_text is not None and lang_ids is not None else None
         h = self.text_encoder(tokens, token_mask, hint, hint_mask, lookahead, cond=lang)
-        return h, _masked_avg(h, token_mask), word_pool(h, word_ids, n_words)
+        words = word_pool(h, word_ids, n_words)
+        if self.context_proj is not None and word_context is not None and n_words > 0:
+            ctx = self.context_proj(word_context[:, :n_words].to(h))
+            words = words + ctx
+            h = h + broadcast_words(ctx, word_ids)
+        return h, _masked_avg(h, token_mask), words
 
     def voice_embedding(
         self,
@@ -391,7 +405,8 @@ class GSDModel(nn.Module):
         if lang is None and self.lang_text is not None:
             lang = torch.zeros(B, dtype=torch.long, device=dev)
         text_h, summary, word_feats = self.encode_text(
-            batch["tokens"], batch["token_mask"], batch["word_ids"], W, hint, hint_mask, lang_ids=lang
+            batch["tokens"], batch["token_mask"], batch["word_ids"], W, hint, hint_mask, lang_ids=lang,
+            word_context=batch.get("word_context"),
         )
         g = self.voice_embedding(batch.get("ref_latents"), batch.get("ref_mask"), batch.get("voice_ids"), B, voice_drop)
         ctx = batch.get("ctx_latents")
@@ -595,6 +610,7 @@ class GSDModel(nn.Module):
         lookahead: Optional[int] = -1,
         generator: Optional[torch.Generator] = None,
         lang_ids: Optional[torch.Tensor] = None,
+        word_context: Optional[torch.Tensor] = None,
     ) -> GenerationState:
         """Set up generation of one utterance.
 
@@ -603,6 +619,7 @@ class GSDModel(nn.Module):
         of the previous utterance (continuity). steer: {"energy": 0.5, ...} target values for the
         interpretable state dimensions (the state drifts towards them, it does not jump).
         lang_ids: (B,) indices into ``cfg.languages`` (see ``language_ids``); None = the first language.
+        word_context: (B, W, cfg.context_features) discourse features of the words (gsd.text.context).
         """
         cfg = self.cfg
         B = tokens.shape[0]
@@ -615,7 +632,9 @@ class GSDModel(nn.Module):
             hint, hint_mask = emphasis.float() * emphasis_strength, emphasis > 0
         if lang_ids is None and self.lang_text is not None:
             lang_ids = torch.zeros(B, dtype=torch.long, device=dev)
-        text_h, summary, word_feats = self.encode_text(tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, lang_ids)
+        text_h, summary, word_feats = self.encode_text(
+            tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, lang_ids, word_context
+        )
         if voice is None:
             voice = self.voice_embedding(ref_latents, ref_mask, voice_ids, B)
         elif voice.dim() == 1:
@@ -689,6 +708,7 @@ class GSDModel(nn.Module):
         emphasis: Optional[torch.Tensor] = None,
         emphasis_strength: float = 1.5,
         lookahead: Optional[int] = -1,
+        word_context: Optional[torch.Tensor] = None,
     ) -> None:
         """Live mode: the text grew (or was corrected). Re-encode it and keep generating seamlessly.
 
@@ -702,7 +722,7 @@ class GSDModel(nn.Module):
         if emphasis is not None and emphasis.any():
             hint, hint_mask = emphasis.float() * emphasis_strength, emphasis > 0
         text_h, _, word_feats = self.encode_text(
-            tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, gs.extra.get("lang_ids")
+            tokens, token_mask, word_ids, W, hint, hint_mask, lookahead, gs.extra.get("lang_ids"), word_context
         )
         if W > 0:
             mu, lv = self.hierarchy.prior_word(word_feats, word_mask, gs.z["utt"])

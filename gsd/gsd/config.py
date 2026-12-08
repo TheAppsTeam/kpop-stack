@@ -121,6 +121,10 @@ class ModelConfig:
     # embedding conditions the text encoder and the global condition. Append new languages at the end
     # (the index is the embedding row), e.g. [ru, uk].
     languages: tuple[str, ...] = ("ru",)
+    # discourse features per word (gsd/text/context.py: new/given word, question type, parenthetical,
+    # position in sentence and text ...): 0 = off, 15 = on. They condition the word-latent prior through
+    # a zero-initialised projection, so the random variation is centred on a reading that fits the text.
+    context_features: int = 0
     input_noise: float = 0.0  # std of Gaussian noise on previous-frame inputs in training (CALM-style robustness)
     text_dropout: float = 0.1  # conditioning dropout for classifier-free guidance
     voice_dropout: float = 0.1

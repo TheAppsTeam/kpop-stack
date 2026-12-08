@@ -276,6 +276,15 @@ def language_repeats(hours: dict, alpha: float, max_repeat: int = 50) -> dict:
     return {lang: int(min(max_repeat, max(1, round(w / base)))) for lang, w in weight.items()}
 
 
+def _check_context(feats: np.ndarray, cfg) -> np.ndarray:
+    if feats.shape[-1] != cfg.model.context_features:
+        raise ValueError(
+            f"model.context_features={cfg.model.context_features}, but gsd.text.context gives "
+            f"{feats.shape[-1]} features per word: set it to {feats.shape[-1]} (or 0 to switch them off)"
+        )
+    return feats
+
+
 class GSDDataset(Dataset):
     def __init__(
         self,
@@ -448,6 +457,16 @@ class GSDDataset(Dataset):
         role = SELF if str(pr.get("speaker", "")) == str(r.get("speaker", "")) else PARTNER
         return ctx, role
 
+    def _word_context(self, i: int, r: dict, text: str, n_words: int):
+        """Discourse features of the words; the previous utterance of the session is the history."""
+        if self.cfg.model.context_features <= 0:
+            return None
+        from gsd.text.context import word_features
+
+        p = self.prev_in_session.get(i)
+        history = [self.records[p].get("transcript") or ""] if p is not None else None
+        return _check_context(word_features(text, self.language_of(r), n_words, history), self.cfg)
+
     def __getitem__(self, j: int) -> dict:
         i = self.index[j]
         r = self.records[i]
@@ -455,14 +474,17 @@ class GSDDataset(Dataset):
         T_full = lat.shape[0]
         text = r.get("transcript") or r.get("text") or ""
         tok = self.tok.encode(text)
+        wctx = self._word_context(i, r, text, len(tok.words))
         spans_s = map_alignment(tok.words, r.get("words"))
         a, b, w0, w1 = self._choose_crop(T_full, spans_s)
         if w0 is None:  # duplex material without usable alignment: audio-only continuation
             tok = TokenizedText([], [], [], [], "")
             spans_s = []
+            wctx = wctx[:0] if wctx is not None else None
         elif (w0, w1) != (0, len(tok.words) - 1) and tok.words:
             tok = crop_tokens(tok, w0, w1)
             spans_s = spans_s[w0 : w1 + 1]
+            wctx = wctx[w0 : w1 + 1] if wctx is not None else None
         x = lat[a:b]
         T = x.shape[0]
         item: dict = {
@@ -480,6 +502,8 @@ class GSDDataset(Dataset):
             "lang_id": self.languages.index(self.language_of(r)),
             "group": self.group_ids.get(str(r.get("group")), -1) if r.get("group") is not None else -1,
         }
+        if wctx is not None:
+            item["word_context"] = wctx
         spans, valid = word_tensors(spans_s, a, T, self.fr)
         item["word_spans"], item["span_mask"] = spans, valid
         feats = None
@@ -577,6 +601,13 @@ class SyntheticDataset(Dataset):
     def __len__(self) -> int:
         return self.n_items
 
+    def _word_context(self, text: str, lang: int, n_words: int) -> dict:
+        if self.cfg.model.context_features <= 0:
+            return {}
+        from gsd.text.context import word_features
+
+        return {"word_context": _check_context(word_features(text, self.languages[lang], n_words), self.cfg)}
+
     def language_for(self, i: int) -> int:
         return i % len(self.languages) if len(self.languages) > 1 else 0
 
@@ -658,6 +689,7 @@ class SyntheticDataset(Dataset):
             "voice_id": speaker if mc.voice.n_enrolled > speaker else -1,
             "lang_id": lang,
             "group": -1,
+            **self._word_context(text, lang, len(tok.words)),
             "word_spans": spans,
             "span_mask": valid,
             "ref_latents": torch.from_numpy(ref),
@@ -717,6 +749,9 @@ def collate(items: list[dict]) -> dict:
     batch["word_mask"] = _mask([it["n_words"] for it in items], W)
     batch["word_spans"] = _pad([it.get("word_spans") for it in items], W, 0, torch.long, (2,))
     batch["span_mask"] = _pad([it.get("span_mask") for it in items], W, False, torch.bool)
+    if any(it.get("word_context") is not None for it in items):
+        C = next(it["word_context"].shape[-1] for it in items if it.get("word_context") is not None)
+        batch["word_context"] = _pad([it.get("word_context") for it in items], W, trailing=(C,))
     if any(it.get("prominence") is not None for it in items):
         batch["prominence"] = _pad([it.get("prominence") for it in items], W)
         batch["prominence_mask"] = _pad([it.get("prominence_mask") for it in items], W, False, torch.bool)

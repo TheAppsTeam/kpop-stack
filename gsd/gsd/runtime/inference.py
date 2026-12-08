@@ -107,7 +107,28 @@ class GSDSynthesizer:
         return resolve_language(self.model.languages, language, text, fallback)
 
     # -- inputs ---------------------------------------------------------------------------------
-    def text_batch(self, texts: Sequence[str]) -> dict:
+    expand_numbers = True  # numbers, dates, units, abbreviations -> words (gsd.text.numbers)
+    stresser = None  # gsd.text.stress.Stresser: stress tool + your lexicon, as used for the training data
+
+    def normalize(self, text: str, language: Optional[str] = None) -> str:
+        """Text as the model reads it: numbers and abbreviations in words (ru/uk), stress marks."""
+        lang = language or self.resolve_language(text)
+        if self.expand_numbers and lang in ("ru", "uk") and any(ch.isdigit() or ch in ".№%$€₽₴" for ch in text):
+            from gsd.text.numbers import expand
+
+            text = expand(text, lang)
+        if self.stresser is not None:
+            text = self.stresser.apply(text, lang)
+        return text
+
+    def text_batch(
+        self,
+        texts: Sequence[str],
+        languages: Optional[Sequence[str]] = None,
+        history: Optional[Sequence[str]] = None,
+    ) -> dict:
+        """Token tensors; with a model trained on discourse features also ``word_context`` (history:
+        earlier texts of the conversation, for the "given word" feature)."""
         encoded = [self.tok.encode(t) for t in texts]
         B = len(encoded)
         L = max(1, max(len(e.ids) for e in encoded))
@@ -125,6 +146,16 @@ class GSDSynthesizer:
             word_mask[b, : len(e.words)] = True
             emphasis[b, :n] = torch.as_tensor([e.emphasis[w] if w >= 0 else 0.0 for w in e.word_ids])
         out = dict(tokens=tokens, token_mask=token_mask, word_ids=word_ids, word_mask=word_mask, emphasis=emphasis)
+        C = int(getattr(self.model.cfg, "context_features", 0) or 0)
+        if self.model.context_proj is not None and C > 0:
+            from gsd.text.context import word_features
+
+            ctx = torch.zeros(B, W, C)
+            for b, (t, e) in enumerate(zip(texts, encoded)):
+                lang = (languages[b] if languages else None) or self.resolve_language(t)
+                f = word_features(t, lang, len(e.words), history)
+                ctx[b, : len(e.words)] = torch.from_numpy(f[:, :C])
+            out["word_context"] = ctx
         out = {k: v.to(self.device) for k, v in out.items()}
         out["n_chars"] = [len(e.ids) for e in encoded]
         return out
@@ -178,10 +209,12 @@ class GSDSynthesizer:
         lookahead: Optional[int] = -1,
         seed: Optional[int] = None,
         language: Optional[str] = None,
+        history: Optional[Sequence[str]] = None,
     ) -> tuple[GenerationState, dict]:
+        """history: earlier texts of the conversation/book (discourse features: which words are given)."""
         var = Variation.parse(variation)
         lang = self.resolve_language(text, language)
-        batch = self.text_batch([text])
+        batch = self.text_batch([self.normalize(text, lang)], [lang], history)
         gen = None
         if seed is not None:
             torch.manual_seed(seed)
@@ -208,8 +241,10 @@ class GSDSynthesizer:
             lookahead=lookahead,
             generator=gen,
             lang_ids=self.model.language_ids(lang, 1),
+            word_context=batch.get("word_context"),
         )
         gs.extra["language"] = lang
+        gs.extra["history"] = list(history or [])
         return gs, batch
 
     @torch.no_grad()
@@ -287,8 +322,12 @@ class GSDSynthesizer:
                     exhausted = True
                     break
                 text = text + nxt
-                batch = self.text_batch([text])
-                self.model.update_text(gs, batch["tokens"], batch["token_mask"], batch["word_ids"], batch["word_mask"], batch["emphasis"])
+                lang = gs.extra.get("language")
+                batch = self.text_batch([self.normalize(text, lang)], [lang], gs.extra.get("history"))
+                self.model.update_text(
+                    gs, batch["tokens"], batch["token_mask"], batch["word_ids"], batch["word_mask"], batch["emphasis"],
+                    word_context=batch.get("word_context"),
+                )
                 n_tok = int(batch["token_mask"].sum())
             audio, dec = self.backend.decode_step(x[:, None], dec)
             yield audio[0].detach().cpu().numpy()
@@ -349,7 +388,11 @@ class SpeechSession:
       ``attempts`` generations until one is far enough from every remembered rendition of the same text
       (reading mode); ``say_stream`` cannot take back what was played, it only remembers.
       ``last_novelty``: distance of the last rendition to the closest earlier one (inf: first time).
+    - the last ``discourse_window`` texts are the discourse history: a word heard there is "given"
+      and is read de-accented (models trained with ``context_features``).
     """
+
+    discourse_window = 8
 
     def __init__(
         self,
@@ -416,6 +459,7 @@ class SpeechSession:
             state=self.state if self.continuity else None,
             steer=dict(self.steer) or None,
             memory=self._memory(),
+            history=self.history[-self.discourse_window :] if self.discourse_window else None,
         )
 
     def _finish(self, text: str, latents: Optional[torch.Tensor], gs: GenerationState) -> None:

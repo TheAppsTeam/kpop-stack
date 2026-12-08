@@ -72,7 +72,7 @@ python scripts/train.py --task latent_spk --config configs/small_ru_uk.yaml trai
 | ASR для WER/CER (`--asr auto`) | GigaAM v3 (`gigaam:v3_e2e_rnnt`) | Whisper large-v3 (`hf:openai/whisper-large-v3`); дословнее, без «исправлений» языковой моделью, — `hf:Yehor/w2v-bert-uk-v2.1` |
 | Выравнивание слов (`align.py --language`) | wav2vec2-large-xlsr-53-russian | w2v-BERT 2.0 uk v2.1 |
 | Ударения (`prepare_manifest.py --stress auto`) | RUAccent | ukrainian-word-stress |
-| Числа словами (код их не раскрывает: сделать заранее, если в данных числа прописью) | `num2words(n, lang="ru")` | `num2words(n, lang="uk")` |
+| Числа, даты, сокращения словами, с падежом и родом | `gsd/text/numbers.py` (+ `pymorphy3-dicts-ru`) | `gsd/text/numbers.py` (+ `pymorphy3-dicts-uk`) |
 | Распознавание в Live (`run_voice.py --transcribe`) | `gigaam:v3_e2e_rnnt`; потоковый T-one — своим хуком `transcribe` (в `build_asr` его нет) | `hf:openai/whisper-large-v3` |
 
 GigaAM обучен только на русском: на украинской речи его WER бессмыслен, и `build_asr` об этом предупреждает. Whisper сам «нормализует» текст, поэтому его WER на синтезе обычно ниже дословного. Для сравнения чекпоинтов берите один и тот же распознаватель.

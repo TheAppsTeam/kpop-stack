@@ -44,6 +44,10 @@ from typing import Iterator, Optional
 
 from _common import ROOT  # noqa: F401
 
+from gsd.text.numbers import expand as expand_numbers
+from gsd.text.stress import Lexicon, has_stress, stress_to_plus  # noqa: F401  (re-exported)
+from gsd.text.stress import stress_tool as _stress_tool
+
 AUDIO_EXT = (".wav", ".flac", ".mp3", ".ogg", ".opus")
 
 
@@ -176,41 +180,6 @@ READERS = {"pairs": read_pairs, "ljspeech": read_ljspeech, "nemo": read_nemo, "t
 # ----------------------------------------------------------------------------------------------
 
 
-def stress_marker(kind: str):
-    """function(text) -> text with stress marks ('+' before the stressed vowel, or a combining acute
-    after it: the tokenizer turns both into '+').
-
-    ruaccent   Russian, RUAccent (pip install ruaccent; API per its README)
-    ukrainian  Ukrainian, ukrainian-word-stress (pip install ukrainian-word-stress; MIT; downloads
-               Stanza models of ~0.5 GB on first use); words it is unsure about stay unmarked
-    """
-    if kind == "ruaccent":
-        from ruaccent import RUAccent
-
-        acc = RUAccent()
-        acc.load(omograph_model_size="turbo", use_dictionary=True)
-        return acc.process_all
-    if kind == "ukrainian":
-        from ukrainian_word_stress import StressSymbol, Stressifier
-
-        stressify = Stressifier(stress_symbol=StressSymbol.CombiningAcuteAccent)
-        return lambda text: stress_to_plus(stressify(text))
-    raise ValueError(f"unknown stress tool '{kind}'")
-
-
-def stress_to_plus(text: str) -> str:
-    """Combining acute after a vowel -> '+' before it (the convention of the manifests)."""
-    import unicodedata
-
-    text = unicodedata.normalize("NFD", text)
-    text = re.sub(r"(\w[\u0300-\u036f]*)\u0301", r"+\1", text)
-    return unicodedata.normalize("NFC", text)
-
-
-def has_stress(text: str) -> bool:
-    return "+" in text or "\u0301" in text
-
-
 def is_valid(key: str, fraction: float) -> bool:
     h = int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
     return h < fraction
@@ -242,26 +211,28 @@ def main(argv=None) -> int:
     ap.add_argument("--stress", choices=["none", "auto", "ruaccent", "ukrainian"], default="none",
                     help="add stress marks to transcripts that have none (auto: by language: ru -> ruaccent, "
                          "uk -> ukrainian)")
+    ap.add_argument("--lexicon", default=None,
+                    help="your stress corrections, 'word<TAB>stressed form' per line (gsd.text.stress.Lexicon): "
+                         "applied after --stress and winning over it")
+    ap.add_argument("--expand", choices=["auto", "none"], default="auto",
+                    help="numbers, dates, units and abbreviations -> words in the record's language (ru/uk), "
+                         "before stress marking (gsd.text.numbers); none: keep transcripts as they are")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)
 
     inp, out = Path(args.input), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     stressers: dict = {}
+    lexicon = Lexicon.load(args.lexicon)
 
     def stress_for(lang: str):
-        kind = args.stress
-        if kind == "auto":
-            from gsd.text.languages import LANGUAGES
+        key = (args.stress, lang)
+        if key not in stressers:
+            stressers[key] = _stress_tool(args.stress, lang)
+        return stressers[key]
 
-            kind = LANGUAGES[lang].stress if lang in LANGUAGES else "none"
-        if kind == "none":
-            return None
-        if kind not in stressers:
-            stressers[kind] = stress_marker(kind)
-        return stressers[kind]
     train, valid = [], []
-    stats = {"seen": 0, "no_audio": 0, "short": 0, "long": 0, "empty": 0}
+    stats = {"seen": 0, "no_audio": 0, "short": 0, "long": 0, "empty": 0, "expanded": 0, "lexicon": 0}
     for item in READERS[args.format](inp, args):
         stats["seen"] += 1
         path = Path(item["path"]).resolve()
@@ -285,9 +256,19 @@ def main(argv=None) -> int:
             stats["long"] += 1
             continue
         lang = args.language or item.get("language") or "ru"
+        if args.expand == "auto" and lang in ("ru", "uk"):
+            expanded = expand_numbers(text, lang)
+            if expanded != text:
+                stats["expanded"] += 1
+                text = expanded
         add_stress = stress_for(lang)
         if add_stress is not None and not has_stress(text):
             text = add_stress(text)
+        if len(lexicon):
+            fixed = lexicon.apply(stress_to_plus(text))
+            if fixed != text:
+                stats["lexicon"] += 1
+                text = fixed
         rec = dict(item) if args.format == "manifest" else {}
         rec.update({"path": str(path), "start": round(start, 4), "duration": round(dur, 4), "transcript": text,
                     "speaker": args.speaker_prefix + str(item.get("speaker", "")),
