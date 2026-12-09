@@ -1,5 +1,6 @@
 // PCE Studio: PSL editor + live WebGPU preview + timeline + procedural audio + export.
 import { AudioEngine } from '../audio/engine.ts';
+import { setupAIPanel } from './ai-panel.ts';
 import type { Block, Diagnostic } from '../psl/ast.ts';
 import { compile, compileBlocks, STYLES, type SceneDesc, type Style } from '../psl/compile.ts';
 import { applyPatch } from '../psl/merge.ts';
@@ -218,6 +219,13 @@ exportBtn.onclick = async () => {
 async function main() {
   code.value = DEFAULT_PSL;
   recompile();
+  setupAIPanel({
+    getPSL: () => code.value,
+    setPSL: (psl) => {
+      code.value = psl;
+      recompile();
+    },
+  });
   let renderer: Renderer;
   try {
     renderer = await Renderer.create($<HTMLCanvasElement>('view'));

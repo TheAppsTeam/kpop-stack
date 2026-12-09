@@ -5,8 +5,8 @@
   "description": "Procedural Cinematic Engine: native WebGPU engine for AI-generated procedural 3D video",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/editor/main.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/pce.js",
-    "dev": "esbuild src/editor/main.ts --bundle --format=esm --target=es2022 --outdir=dist --servedir=. --serve=8000",
+    "build": "esbuild src/editor/main.ts --bundle --splitting --minify --format=esm --target=es2022 --outdir=dist",
+    "dev": "esbuild src/editor/main.ts --bundle --splitting --format=esm --target=es2022 --outdir=dist --servedir=. --serve=8000",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\""
   },
@@ -15,5 +15,8 @@
     "@webgpu/types": "^0.1.74",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.19.0"
   }
 }
