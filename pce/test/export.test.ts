@@ -123,3 +123,61 @@ test('keyframes: first frame, every camera cut, at most 2 s apart', () => {
   for (let i = 1; i < sorted.length; i++) assert.ok(sorted[i] - sorted[i - 1] <= 60);
   assert.ok(sorted[sorted.length - 1] < 300);
 });
+
+// ---- MP4 ------------------------------------------------------------------------------------
+import { aacConfig, avcCodec, findBox, muxMP4, readBoxes } from '../src/export/mp4.ts';
+
+test('H.264 level follows resolution and frame rate', () => {
+  assert.equal(avcCodec(1280, 720, 30), 'avc1.64001f');
+  assert.equal(avcCodec(1920, 1080, 30), 'avc1.640028');
+  assert.equal(avcCodec(1920, 1080, 60), 'avc1.64002a');
+  assert.equal(avcCodec(2560, 1440, 30), 'avc1.640032');
+  assert.equal(avcCodec(3840, 2160, 30), 'avc1.640033');
+  assert.equal(avcCodec(3840, 2160, 60), 'avc1.640034');
+});
+
+test('mp4: fast start, sample tables point at the right bytes', () => {
+  const vp: Packet[] = Array.from({ length: 48 }, (_, i) => ({ data: new Uint8Array([0xa0, i, i, i]), timestamp: Math.round((i * 1e6) / 24), key: i % 24 === 0 }));
+  const ap: Packet[] = Array.from({ length: 100 }, (_, i) => ({ data: new Uint8Array([0xb0, i]), timestamp: i * 20_000, duration: 20_000, key: true }));
+  const head = opusHead(2, 48000, 312);
+  const file = muxMP4({ video: { codec: 'avc', width: 1920, height: 1080, fps: 24, description: new Uint8Array([1, 0x64, 0, 0x28]) }, videoPackets: vp,
+    audio: { codec: 'opus', sampleRate: 48000, channels: 2, description: head }, audioPackets: ap });
+  const top = readBoxes(file).map((b) => b.type);
+  assert.deepEqual(top, ['ftyp', 'moov', 'mdat']);
+  const dv = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset, b.byteLength);
+  for (const [nth, packets, tag] of [[0, vp, 0xa0], [1, ap, 0xb0]] as const) {
+    const stbl = `moov/trak/mdia/minf/stbl`;
+    const stsz = findBox(file, `${stbl}/stsz`, nth)!.body;
+    const co64 = findBox(file, `${stbl}/co64`, nth)!.body;
+    assert.equal(dv(stsz).getUint32(8), packets.length);
+    packets.forEach((p, i) => {
+      const off = Number(dv(co64).getBigUint64(8 + i * 8));
+      assert.equal(dv(stsz).getUint32(12 + i * 4), p.data.length);
+      assert.deepEqual([...file.subarray(off, off + p.data.length)], [...p.data], `${tag === 0xa0 ? 'video' : 'audio'} sample ${i}`);
+    });
+  }
+  // Video: 90 kHz, 3750 ticks per frame at 24 fps, keyframes listed in stss.
+  const stts = findBox(file, 'moov/trak/mdia/minf/stbl/stts', 0)!.body;
+  assert.deepEqual([dv(stts).getUint32(4), dv(stts).getUint32(8), dv(stts).getUint32(12)], [1, 48, 3750]);
+  const stss = findBox(file, 'moov/trak/mdia/minf/stbl/stss', 0)!.body;
+  assert.deepEqual([dv(stss).getUint32(4), dv(stss).getUint32(8), dv(stss).getUint32(12)], [2, 1, 25]);
+  // Audio: Opus with a big-endian dOps pre-skip and an edit list that trims it.
+  const stsd = findBox(file, 'moov/trak/mdia/minf/stbl/stsd', 1)!.body;
+  const at = Buffer.from(stsd).indexOf('dOps');
+  assert.equal(dv(stsd).getUint16(at + 6), 312);
+  const elst = findBox(file, 'moov/trak/edts/elst', 1)!.body;
+  assert.equal(dv(elst).getInt32(12), 312);
+  assert.ok(!findBox(file, 'moov/trak/mdia/minf/stbl/ctts', 0), 'no reordering, no ctts');
+});
+
+test('mp4: AAC config and out-of-order frames get esds and ctts', () => {
+  assert.deepEqual([...aacConfig(48000, 2)], [0x11, 0x90]);
+  assert.deepEqual([...aacConfig(44100, 2)], [0x12, 0x10]);
+  const order = [0, 2, 1, 3]; // a B-frame shown before the frame decoded ahead of it
+  const vp: Packet[] = order.map((k, i) => ({ data: new Uint8Array([i]), timestamp: Math.round((k * 1e6) / 25), key: i === 0 }));
+  const file = muxMP4({ video: { codec: 'avc', width: 64, height: 64, fps: 25, description: new Uint8Array([1]) }, videoPackets: vp,
+    audio: { codec: 'aac', sampleRate: 48000, channels: 2 }, audioPackets: [{ data: new Uint8Array([7]), timestamp: 0, key: true }] });
+  assert.ok(findBox(file, 'moov/trak/mdia/minf/stbl/ctts', 0));
+  const stsd = findBox(file, 'moov/trak/mdia/minf/stbl/stsd', 1)!.body;
+  assert.ok(Buffer.from(stsd).indexOf('esds') > 0 && Buffer.from(stsd).indexOf(Buffer.from([0x05, 0x80, 0x80, 0x80, 0x02, 0x11, 0x90])) > 0);
+});

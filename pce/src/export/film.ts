@@ -1,17 +1,23 @@
 // Cinematic Export: frame-exact rendering, slower than real time if it has to be.
 // Every frame i is evaluate(scene, i / fps) rendered headless at the target resolution, so
-// the film never drops or repeats frames whatever the GPU speed. Frames go through WebCodecs
-// (VP9, else VP8); the soundtrack is rendered offline (OfflineAudioContext) and encoded
-// to Opus; both are muxed into WebM by our own muxer.
+// the film never drops or repeats frames whatever the GPU speed. Frames go through WebCodecs;
+// the soundtrack is rendered offline (OfflineAudioContext). Our own muxers write the file:
+//   WebM: VP9 (else VP8) + Opus
+//   MP4:  H.264 + AAC where the browser can encode AAC, else Opus (both standard in MP4)
 import { renderSoundtrack } from '../audio/engine.ts';
 import type { SceneDesc } from '../psl/compile.ts';
 import type { Style } from '../psl/compile.ts';
 import type { LodMode, Renderer } from '../render/renderer.ts';
 import { activeCamera, activeCameraIndex, evaluate, sceneAt, shutterHalf } from '../timeline/evaluate.ts';
 import type { Obj } from '../world/object.ts';
+import { avcCodec, muxMP4 } from './mp4.ts';
 import { muxWebM, type Packet, type VideoCodec } from './webm.ts';
 
+export type Container = 'webm' | 'mp4';
+
 export interface ExportOptions {
+  /** File format; WebM by default. */
+  format?: Container;
   width: number;
   height: number;
   fps: number;
@@ -28,7 +34,11 @@ export interface ExportOptions {
 
 export interface ExportProgress { phase: 'sound' | 'frames' | 'mux'; frame: number; frames: number; }
 
-export interface ExportResult { blob: Blob; codec: string; frames: number; seconds: number; audio: boolean; bytes: number; }
+export interface ExportResult {
+  blob: Blob; format: Container; extension: string;
+  codec: string; audioCodec: string | null;
+  frames: number; seconds: number; audio: boolean; bytes: number;
+}
 
 /** VP9 profile 0, 8-bit, with a level that covers the resolution and frame rate. */
 export function vp9Codec(width: number, height: number, fps: number): string {
@@ -78,23 +88,31 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: 
   const check = () => { if (opts.signal?.aborted) throw abortError(); };
 
   // ---- codec -----------------------------------------------------------------------------
-  const candidates: [VideoCodec, string][] = [['vp9', vp9Codec(width, height, fps)], ['vp8', 'vp8']];
-  let chosen: [VideoCodec, VideoEncoderConfig] | null = null;
+  const format: Container = opts.format ?? 'webm';
+  const candidates: [VideoCodec | 'avc', string][] = format === 'mp4'
+    ? [['avc', avcCodec(width, height, fps)]]
+    : [['vp9', vp9Codec(width, height, fps)], ['vp8', 'vp8']];
+  let chosen: [VideoCodec | 'avc', VideoEncoderConfig] | null = null;
   for (const [kind, codec] of candidates) {
-    const config: VideoEncoderConfig = { codec, width, height, bitrate, framerate: fps, latencyMode: 'quality' };
+    const config: VideoEncoderConfig = { codec, width, height, bitrate, framerate: fps, latencyMode: 'quality', ...(kind === 'avc' ? { avc: { format: 'avc' } } : {}) };
     const s = await VideoEncoder.isConfigSupported(config).catch(() => null);
     if (s?.supported) { chosen = [kind, config]; break; }
   }
-  if (!chosen) throw new Error(`No WebM video encoder for ${width}×${height} at ${fps} fps in this browser.`);
+  if (!chosen) throw new Error(`No ${format === 'mp4' ? 'H.264' : 'VP9/VP8'} encoder for ${width}×${height} at ${fps} fps in this browser.`);
   const [kind, config] = chosen;
 
   // ---- soundtrack (offline, before the frames: it is fast) --------------------------------
   let audioPackets: Packet[] = [];
   let audioDesc: Uint8Array | undefined;
+  let audioCodec: 'aac' | 'opus' | null = null;
   const SR = 48000, CH = 2;
   if (opts.audio && typeof AudioEncoder !== 'undefined' && typeof OfflineAudioContext !== 'undefined') {
-    const aConf: AudioEncoderConfig = { codec: 'opus', sampleRate: SR, numberOfChannels: CH, bitrate: 160_000 };
-    if ((await AudioEncoder.isConfigSupported(aConf).catch(() => null))?.supported) {
+    let aConf: AudioEncoderConfig | null = null;
+    for (const [name, codec] of (format === 'mp4' ? [['aac', 'mp4a.40.2'], ['opus', 'opus']] : [['opus', 'opus']]) as ['aac' | 'opus', string][]) {
+      const c: AudioEncoderConfig = { codec, sampleRate: SR, numberOfChannels: CH, bitrate: name === 'aac' ? 192_000 : 160_000 };
+      if ((await AudioEncoder.isConfigSupported(c).catch(() => null))?.supported) { aConf = c; audioCodec = name; break; }
+    }
+    if (aConf) {
       progress('sound', 0);
       const buf = await renderSoundtrack(scene, SR, CH);
       check();
@@ -184,14 +202,28 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: 
 
   // ---- mux -------------------------------------------------------------------------------
   progress('mux', frames);
-  const bytes = muxWebM({
-    video: { codec: kind, width, height, fps, description: videoDesc },
-    videoPackets,
-    audio: audioPackets.length ? { codec: 'opus', sampleRate: SR, channels: CH, description: audioDesc } : undefined,
-    audioPackets,
-  });
+  const hasAudio = audioPackets.length > 0 && audioCodec !== null;
+  let bytes: Uint8Array;
+  if (kind === 'avc') {
+    if (!videoDesc) throw new Error('The H.264 encoder did not provide its configuration (avcC).');
+    bytes = muxMP4({
+      video: { codec: 'avc', width, height, fps, description: videoDesc },
+      videoPackets,
+      audio: hasAudio ? { codec: audioCodec!, sampleRate: SR, channels: CH, description: audioDesc } : undefined,
+      audioPackets,
+    });
+  } else {
+    bytes = muxWebM({
+      video: { codec: kind, width, height, fps, description: videoDesc },
+      videoPackets,
+      audio: hasAudio ? { codec: 'opus', sampleRate: SR, channels: CH, description: audioDesc } : undefined,
+      audioPackets,
+    });
+  }
   return {
-    blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'video/webm' }),
-    codec: config.codec, frames, seconds: frames / fps, audio: audioPackets.length > 0, bytes: bytes.length,
+    blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: format === 'mp4' ? 'video/mp4' : 'video/webm' }),
+    format, extension: format,
+    codec: config.codec, audioCodec: hasAudio ? audioCodec : null,
+    frames, seconds: frames / fps, audio: hasAudio, bytes: bytes.length,
   };
 }

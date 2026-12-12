@@ -20,7 +20,7 @@
                                    │
                      ┌─────────────┴─────────────┐
                      ▼                           ▼
-              Live Preview (canvas)     Headless (texture ► readPixels ► VideoEncoder ► WebM)
+              Live Preview (canvas)     Headless (texture ► readPixels ► VideoEncoder ► MP4/WebM)
 ```
 
 ## Принципы и где они в коде
@@ -45,7 +45,7 @@
 | `src/timeline` | Камера, окружение и позы транспорта в момент `t` |
 | `src/render` | WebGPU: небо, меши, осадки, каскадные тени, точечные источники, bloom, HDR, MSAA, headless-режим |
 | `src/audio` | Процедурный звук через Web Audio: живой (`AudioContext`) и офлайн для экспорта (`OfflineAudioContext`) |
-| `src/export` | Cinematic Export: покадровый рендер, WebCodecs, WebM-муксер |
+| `src/export` | Cinematic Export: покадровый рендер, WebCodecs, MP4- и WebM-муксеры |
 | `src/ai` | Системный промпт из схемы, цикл AI-режиссёра, адаптер Claude |
 | `src/editor` | PCE Studio |
 

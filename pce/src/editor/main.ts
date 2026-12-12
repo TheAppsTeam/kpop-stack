@@ -1,6 +1,6 @@
 // PCE Studio: PSL editor + live WebGPU preview + timeline + procedural audio + export.
 import { AudioEngine } from '../audio/engine.ts';
-import { exportFilm } from '../export/film.ts';
+import { exportFilm, type Container } from '../export/film.ts';
 import { setupAIPanel } from './ai-panel.ts';
 import type { Block, Diagnostic } from '../psl/ast.ts';
 import { compile, compileBlocks, STYLES, type SceneDesc, type Style } from '../psl/compile.ts';
@@ -223,6 +223,7 @@ exportBtn.onclick = async () => {
   if (!scene || exporting || !liveRenderer) return;
   const [width, height] = $<HTMLSelectElement>('exRes').value.split('x').map(Number);
   const fps = +$<HTMLSelectElement>('exFps').value;
+  const format = $<HTMLSelectElement>('exFormat').value as Container;
   const style = (styleSel.value || scene.style) as Style;
   const lodMode: LodMode = lodSel.value === 'scene' || lodSel.value === 'adaptive' ? scene.quality : +lodSel.value;
   const bar = $<HTMLProgressElement>('exProgress');
@@ -240,7 +241,7 @@ exportBtn.onclick = async () => {
   try {
     exportRenderer = await Renderer.create(null);
     const r = await exportFilm(exportRenderer, film, world, {
-      width, height, fps, style, lodMode, audio: $<HTMLInputElement>('exAudio').checked, signal: exporting.signal,
+      format, width, height, fps, style, lodMode, audio: $<HTMLInputElement>('exAudio').checked, signal: exporting.signal,
       onProgress: (p) => {
         bar.value = p.phase === 'frames' ? p.frame / p.frames : p.phase === 'mux' ? 1 : 0;
         const el = (performance.now() - t0) / 1000;
@@ -251,11 +252,11 @@ exportBtn.onclick = async () => {
     });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(r.blob);
-    a.download = `${film.name.replace(/\W+/g, '_') || 'film'}_${height}p${fps}.webm`;
+    a.download = `${film.name.replace(/\W+/g, '_') || 'film'}_${height}p${fps}.${r.extension}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
     status.textContent = `готово: кадров ${r.frames}, ${r.seconds.toFixed(1)} с, ${(r.bytes / 1e6).toFixed(1)} МБ\n` +
-      `${r.codec}${r.audio ? ' + opus' : ''} · ${((performance.now() - t0) / 1000).toFixed(1)} с на рендер`;
+      `${r.codec}${r.audioCodec ? ' + ' + r.audioCodec : ''} · ${((performance.now() - t0) / 1000).toFixed(1)} с на рендер`;
   } catch (e) {
     status.textContent = exporting?.signal.aborted ? 'экспорт отменён' : `ошибка: ${(e as Error).name}: ${(e as Error).message}`;
   } finally {
