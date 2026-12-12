@@ -8,7 +8,7 @@ import { applyPatch } from '../psl/merge.ts';
 import { parse } from '../psl/parser.ts';
 import { printDocument } from '../psl/printer.ts';
 import { Renderer, type LodMode } from '../render/renderer.ts';
-import { evaluate } from '../timeline/evaluate.ts';
+import { evaluate, shutterHalf } from '../timeline/evaluate.ts';
 import { buildWorld } from '../world/generate.ts';
 import type { Obj } from '../world/object.ts';
 
@@ -280,7 +280,9 @@ async function main() {
       const st = evaluate(scene, t);
       const style = (styleSel.value || scene.style) as Style;
       const lodMode: LodMode = lodSel.value === 'scene' ? scene.quality : lodSel.value === 'adaptive' ? 'adaptive' : +lodSel.value;
-      const r = renderer.render(st, statics, style, lodMode);
+      // Preview motion blur: screen-space, from the camera at shutter open (30 fps, its shutter angle).
+      const shutterFrom = st.camera.motionBlur ? evaluate(scene, Math.max(0, t - shutterHalf(st.camera, 30))).camera : undefined;
+      const r = renderer.render(st, statics, style, lodMode, { shutterFrom });
       renderer.feedFrameTime(dt * 1000);
       if (audio) audio.update(scene, st, audioOn);
       scrub.value = String(Math.round((t / scene.duration) * 1000));
@@ -297,6 +299,7 @@ async function main() {
         `lights     ${r.lights}\n` +
         `shadow obj ${r.shadowCasters}\n` +
         `lod bias   ${r.lodBias.toFixed(2)}\n` +
+        `post       ${r.post.join(', ') || '-'}\n` +
         `seed       ${scene.seed}`;
     }
     requestAnimationFrame(frame);

@@ -26,8 +26,8 @@ test('the reference Night City scene compiles', () => {
   assert.equal(r.scene.cameras[0].lens, 35);
   assert.equal(r.scene.cameras[0].target, 'hero_car');
   assert.equal(r.scene.vehicles[0].speed, 45);
-  // Planned features are accepted but reported honestly.
-  assert.equal(r.diagnostics.filter((d) => d.severity === 'warning').length, 2);
+  // Depth of field and motion blur are rendered now: no "planned" warnings.
+  assert.equal(r.diagnostics.filter((d) => d.severity === 'warning').length, 0);
 });
 
 test('defaults fill unspecified properties', () => {

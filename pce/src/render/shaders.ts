@@ -19,6 +19,9 @@ struct U {
   shadowVP: array<mat4x4f, ${CASCADES}>,
   shadow: vec4f,    // cascade split distance, texel size c0 (m), texel size c1 (m), enabled
   lighting: vec4f,  // light count, bloom amount, far fade distance, -
+  shutterVP: mat4x4f, // view-projection at shutter open (camera motion blur)
+  lens: vec4f,      // focus distance (m), CoC scale (px), max CoC (px), effect flags
+  post: vec4f,      // reflection strength, -, -, -
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -60,7 +63,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
   o.ndc = p;
   return o;
 }
-@fragment fn fs(inp: VO) -> @location(0) vec4f {
+// Second target of every scene pass: distance from the camera (m), reflectivity, normal.xz.
+// It drives the post passes (reflections, depth of field, motion blur).
+const SKY_DIST = 60000.0;
+struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
+@fragment fn fs(inp: VO) -> SceneOut {
   let w = u.invViewProj * vec4f(inp.ndc, 1.0, 1.0);
   let dir = normalize(w.xyz / w.w - u.camPos.xyz);
   let h = max(dir.y, 0.0);
@@ -70,7 +77,7 @@ struct VO { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
   c += u.sunColor.rgb * (pow(sd, 1500.0) * 40.0 + pow(sd, 10.0) * 0.2) * u.sunDir.w * clear;
   let star = step(0.9975, hash13(floor(dir * 420.0)));
   c += vec3f(star) * u.sunColor.w * smoothstep(0.0, 0.25, h) * clear * 1.5;
-  return vec4f(c, 1.0);
+  return SceneOut(vec4f(c, 1.0), vec4f(SKY_DIST, 0.0, 0.0, 1.0));
 }
 `;
 
@@ -185,7 +192,8 @@ fn pointLights(wp: vec3f, n: vec3f, V: vec3f, rough: f32, f0: vec3f, realistic: 
   return r;
 }
 
-@fragment fn fs(inp: VOut) -> @location(0) vec4f {
+struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
+@fragment fn fs(inp: VOut) -> SceneOut {
   let style = styleId();
   let V = normalize(u.camPos.xyz - inp.wp);
   let dist = length(u.camPos.xyz - inp.wp);
@@ -252,7 +260,13 @@ fn pointLights(wp: vec3f, n: vec3f, V: vec3f, rough: f32, f0: vec3f, realistic: 
       + ggx(n, V, L, rough, f0) * sun * sh + pl.spec
       + env * Fv * (1.0 - rough * 0.7);
   }
-  return vec4f(applyFog(c + emis, dist), 1.0);
+  // Screen-space reflections: wet ground, lacquered and metal bodies. Fog hides them with distance.
+  var refl = 0.0;
+  if (mat == 4u) { refl = u.params.y * 0.9; }
+  if (mat == 1u) { refl = 0.35; }
+  if (mat == 2u) { refl = 0.25; }
+  refl *= exp(-pow(dist * u.fogColor.w, 2.0));
+  return SceneOut(vec4f(applyFog(c + emis, dist), 1.0), vec4f(dist, refl, n.x, n.z));
 }
 `;
 
@@ -340,5 +354,140 @@ fn aces(x: vec3f) -> vec3f {
     c = mix(vec3f(dot(c, vec3f(0.299, 0.587, 0.114))), c, 0.88) * vec3f(1.0, 0.97, 1.04);
   }
   return vec4f(pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.2)), 1.0);
+}
+`;
+
+/**
+ * Post passes on the HDR image, each optional, each reading the scene's second target
+ * (distance, reflectivity, normal):
+ *   reflect: screen-space reflections, ray-marched against the distance buffer
+ *   dof:     depth of field from a thin-lens circle of confusion, single-pass gather
+ *   motion:  camera motion blur, from reprojecting each pixel to the shutter-open camera
+ */
+export const POST = UNIFORMS + FULLSCREEN + /* wgsl */ `
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var gbuf: texture_2d<f32>;
+
+fn dims() -> vec2f { return vec2f(textureDimensions(src)); }
+fn colorAt(uv: vec2f) -> vec3f { return textureSampleLevel(src, samp, uv, 0.0).rgb; }
+fn gAt(uv: vec2f) -> vec4f {
+  let p = clamp(vec2i(uv * dims()), vec2i(0), vec2i(dims()) - 1);
+  return textureLoad(gbuf, p, 0);
+}
+fn rayDir(uv: vec2f) -> vec3f {
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let w = u.invViewProj * vec4f(ndc, 1.0, 1.0);
+  return normalize(w.xyz / w.w - u.camPos.xyz);
+}
+fn toUv(p: vec3f, vp: mat4x4f) -> vec3f {
+  let c = vp * vec4f(p, 1.0);
+  return vec3f((c.xy / c.w) * vec2f(0.5, -0.5) + 0.5, c.w);
+}
+
+@fragment fn reflectFs(inp: FO) -> @location(0) vec4f {
+  let uv = inp.uv;
+  let base = colorAt(uv);
+  let g = gAt(uv);
+  if (g.y < 0.01) { return vec4f(base, 1.0); }
+  let rd = rayDir(uv);
+  let P = u.camPos.xyz + rd * g.x;
+  var n = vec3f(g.z, sqrt(max(1.0 - g.z * g.z - g.w * g.w, 0.0)), g.w);
+  // Rain ripples on wet ground: a small animated perturbation of the normal.
+  let t = u.camPos.w;
+  n += vec3f(sin(P.x * 9.0 + t * 7.0) + sin(P.z * 7.3 - t * 5.0), 0.0,
+             cos(P.z * 8.1 + t * 6.0) + sin(P.x * 6.7 + t * 4.0)) * 0.012 * u.params.y;
+  n = normalize(n);
+  let R = reflect(rd, n);
+  if (R.y < -0.2) { return vec4f(base, 1.0); }
+  var stepLen = max(0.12, g.x * 0.015);
+  var p = P + n * 0.05;
+  var prev = p;
+  var hit = vec3f(0.0);
+  var found = 0.0;
+  for (var i = 0; i < 40; i++) {
+    prev = p;
+    p += R * stepLen;
+    stepLen *= 1.12;
+    let s = toUv(p, u.viewProj);
+    if (s.z <= 0.0 || any(s.xy < vec2f(0.0)) || any(s.xy > vec2f(1.0))) { break; }
+    let sceneD = gAt(s.xy).x;
+    let rayD = length(p - u.camPos.xyz);
+    if (rayD > sceneD && rayD - sceneD < stepLen * 1.5 + 0.2) {
+      // Refine between the last two points, then fade towards the screen edges.
+      var a = prev;
+      var b = p;
+      for (var k = 0; k < 5; k++) {
+        let m = (a + b) * 0.5;
+        let sm = toUv(m, u.viewProj);
+        if (length(m - u.camPos.xyz) > gAt(sm.xy).x) { b = m; } else { a = m; }
+      }
+      let sh = toUv(b, u.viewProj).xy;
+      // Reject hits that land far from the refined point (a thin object we passed behind).
+      if (abs(length(b - u.camPos.xyz) - gAt(sh).x) > stepLen) { break; }
+      let edge = min(min(sh.x, 1.0 - sh.x), min(sh.y, 1.0 - sh.y));
+      found = smoothstep(0.0, 0.08, edge) * (1.0 - f32(i) / 40.0);
+      hit = colorAt(sh);
+      break;
+    }
+  }
+  let nv = max(dot(-rd, n), 0.0);
+  let fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+  let k = g.y * mix(0.08, 1.0, fresnel) * found * u.post.x;
+  return vec4f(base + min(hit, vec3f(32.0)) * k, 1.0);
+}
+
+// Circle of confusion in pixels for a surface at distance d (thin lens, full-frame sensor).
+fn coc(d: f32) -> f32 {
+  return clamp(u.lens.y * abs(d - u.lens.x) / max(d, 0.05), 0.0, u.lens.z);
+}
+
+@fragment fn dofFs(inp: FO) -> @location(0) vec4f {
+  // Single-pass scatter-as-gather on a golden-angle spiral. Samples behind the pixel are not
+  // allowed to blur more than twice its own CoC, so a sharp subject keeps its edges.
+  let uv = inp.uv;
+  let px = 1.0 / dims();
+  let d0 = gAt(uv).x;
+  let s0 = coc(d0);
+  var col = colorAt(uv);
+  var tot = 1.0;
+  let maxR = u.lens.z;
+  let radStep = max(0.5, maxR * maxR / 128.0);
+  var r = radStep;
+  var ang = 0.0;
+  for (var i = 0; i < 96; i++) {
+    if (r >= maxR) { break; }
+    let suv = uv + vec2f(cos(ang), sin(ang)) * r * px;
+    let sc = colorAt(suv);
+    let sd = gAt(suv).x;
+    var ss = coc(sd);
+    if (sd > d0) { ss = clamp(ss, 0.0, s0 * 2.0); }
+    let m = smoothstep(r - 0.5, r + 0.5, ss);
+    col += mix(col / tot, sc, m);
+    tot += 1.0;
+    r += radStep / r;
+    ang += 2.39996323;
+  }
+  return vec4f(col / tot, 1.0);
+}
+
+@fragment fn motionFs(inp: FO) -> @location(0) vec4f {
+  // Where was this surface at shutter open? Blur symmetrically along that screen motion.
+  let uv = inp.uv;
+  let d = min(gAt(uv).x, 20000.0);
+  let P = u.camPos.xyz + rayDir(uv) * d;
+  let prev = toUv(P, u.shutterVP);
+  var vel = uv - prev.xy;
+  if (prev.z <= 0.0) { vel = vec2f(0.0); }
+  let len = length(vel);
+  if (len > 0.05) { vel *= 0.05 / len; }
+  if (length(vel * dims()) < 0.5) { return vec4f(colorAt(uv), 1.0); }
+  var col = vec3f(0.0);
+  let N = 12;
+  for (var i = 0; i < N; i++) {
+    let k = f32(i) / f32(N - 1) * 2.0 - 1.0;
+    col += colorAt(uv + vel * k);
+  }
+  return vec4f(col / f32(N), 1.0);
 }
 `;

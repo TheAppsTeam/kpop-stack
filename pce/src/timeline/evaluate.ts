@@ -5,13 +5,20 @@ import type { CameraDesc, EnvironmentDesc, SceneDesc } from '../psl/compile.ts';
 import type { Obj } from '../world/object.ts';
 import { poseVehicle, vehiclePosition } from '../world/vehicles.ts';
 
-export interface CameraState { eye: Vec3; target: Vec3; fov: number; }
+export interface CameraState {
+  eye: Vec3; target: Vec3; fov: number;
+  /** Physical lens: focal length (mm, full frame), f-number, focus distance (m). */
+  lens: number; aperture: number; focus: number;
+  dof: boolean; motionBlur: boolean;
+  /** Shutter angle in degrees: exposure time is shutter / 360 / fps. */
+  shutter: number;
+}
 export interface EnvState {
   sunDir: Vec3; sunIntensity: number; sunColor: Vec3; night: number;
   zenith: Vec3; horizon: Vec3; fogDensity: number;
   precip: number; precipSpeed: number; precipLength: number; windX: number;
   wetness: number; exposure: number;
-  shadows: boolean; bloom: number;
+  shadows: boolean; bloom: number; reflections: boolean;
 }
 export interface FrameState {
   t: number;
@@ -36,7 +43,8 @@ export function evaluate(scene: SceneDesc, t: number): FrameState {
 }
 
 const DEFAULT_CAMERA: CameraDesc = {
-  lens: 35, movement: 'orbit', target: null, start: 0, end: 10, distance: 3, position: null, depth_of_field: false, motion_blur: false,
+  lens: 35, movement: 'orbit', target: null, start: 0, end: 10, distance: 3, position: null,
+  depth_of_field: false, aperture: 2.8, focus: -1, motion_blur: false, shutter: 180,
 };
 
 export function activeCamera(scene: SceneDesc, t: number): CameraDesc {
@@ -74,7 +82,12 @@ function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): 
   }
   // Vertical field of view of a full-frame (36x24 mm) sensor.
   const fov = 2 * Math.atan(12 / cam.lens);
-  return { eye, target: look, fov };
+  // Autofocus on the target unless a focus distance is given.
+  const focus = cam.focus > 0 ? cam.focus : Math.hypot(look[0] - eye[0], look[1] - eye[1], look[2] - eye[2]);
+  return {
+    eye, target: look, fov, lens: cam.lens, aperture: cam.aperture, focus,
+    dof: cam.depth_of_field, motionBlur: cam.motion_blur, shutter: cam.shutter,
+  };
 }
 
 const mix3 = (a: Vec3, b: Vec3, x: number): Vec3 => lerp3(a, b, clamp(x, 0, 1));
@@ -114,5 +127,14 @@ export function evalEnvironment(env: EnvironmentDesc): EnvState {
     exposure: env.exposure * (1 + night * 0.5),
     shadows: env.shadows,
     bloom: env.bloom,
+    reflections: env.reflections,
   };
+}
+
+/**
+ * Exposure window of one frame: [t - half, t + half], with half = shutter / 360 / fps / 2.
+ * Motion blur integrates the scene over this window.
+ */
+export function shutterHalf(camera: { shutter: number }, fps: number): number {
+  return camera.shutter / 360 / fps / 2;
 }

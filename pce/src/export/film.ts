@@ -7,7 +7,7 @@ import { renderSoundtrack } from '../audio/engine.ts';
 import type { SceneDesc } from '../psl/compile.ts';
 import type { Style } from '../psl/compile.ts';
 import type { LodMode, Renderer } from '../render/renderer.ts';
-import { evaluate } from '../timeline/evaluate.ts';
+import { activeCamera, evaluate, shutterHalf } from '../timeline/evaluate.ts';
 import type { Obj } from '../world/object.ts';
 import { muxWebM, type Packet, type VideoCodec } from './webm.ts';
 
@@ -18,6 +18,8 @@ export interface ExportOptions {
   style: Style;
   lodMode: LodMode;
   audio: boolean;
+  /** Sub-frames per frame for motion blur (cameras with motion_blur only). */
+  motionSamples?: number;
   /** Bits per pixel per frame; 0.12 is visually clean for rendered content. */
   quality?: number;
   signal?: AbortSignal;
@@ -45,6 +47,20 @@ export function keyframes(scene: SceneDesc, fps: number, frames: number): Set<nu
     else if (i - last >= fps * 2) { k.add(i); last = i; }
   }
   return k;
+}
+
+/**
+ * Sub-frame times for true motion blur: `count` instants spread evenly over the shutter
+ * window around t. Instants that would fall into another camera shot (or outside the film)
+ * are pulled back to t, so a cut never ghosts.
+ */
+export function subframeTimes(scene: SceneDesc, t: number, fps: number, count: number): number[] {
+  const cam = activeCamera(scene, t);
+  const half = shutterHalf(cam, fps);
+  return Array.from({ length: count }, (_, k) => {
+    const tk = t - half + ((k + 0.5) / count) * 2 * half;
+    return tk < 0 || tk > scene.duration || activeCamera(scene, tk) !== cam ? t : tk;
+  });
 }
 
 const evenDown = (n: number) => Math.max(2, n & ~1);
@@ -134,7 +150,21 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: 
       check();
       if (encError) throw encError;
       const t = i / fps;
-      renderer.render(evaluate(scene, t), statics, opts.style, opts.lodMode, { width, height });
+      const size = { width, height };
+      if (activeCamera(scene, t).motion_blur) {
+        // True motion blur: average sub-frames across the shutter (moving cars, rain and
+        // camera alike); each sub-frame also gets screen-space blur over its own slice.
+        const times = subframeTimes(scene, t, fps, opts.motionSamples ?? 8);
+        times.forEach((tk, index) => {
+          const st = evaluate(scene, tk);
+          const slice = shutterHalf(st.camera, fps) / times.length;
+          renderer.render(st, statics, opts.style, opts.lodMode, {
+            size, accumulate: { index, count: times.length }, shutterFrom: evaluate(scene, Math.max(0, tk - slice)).camera,
+          });
+        });
+      } else {
+        renderer.render(evaluate(scene, t), statics, opts.style, opts.lodMode, { size });
+      }
       const px = await renderer.readPixels();
       const frame = new VideoFrame(px.data, {
         format: 'RGBA', codedWidth: width, codedHeight: height,

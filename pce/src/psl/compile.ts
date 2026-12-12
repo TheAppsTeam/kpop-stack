@@ -28,6 +28,7 @@ export interface EnvironmentDesc {
   exposure: number;
   shadows: boolean;
   bloom: number;
+  reflections: boolean;
 }
 export interface VehicleDesc {
   name: string;
@@ -59,7 +60,10 @@ export interface CameraDesc {
   distance: number;
   position: Vec3 | null;
   depth_of_field: boolean;
+  aperture: number;
+  focus: number;
   motion_blur: boolean;
+  shutter: number;
 }
 export interface AudioDesc {
   rain: 'procedural' | 'off';
@@ -140,6 +144,7 @@ export const SCHEMA: Record<string, BlockSpec> = {
       exposure: { t: 'num', min: 0.1, max: 8, def: 1 },
       shadows: { t: 'bool', def: true },
       bloom: { t: 'num', min: 0, max: 1, def: 0.5 },
+      reflections: { t: 'bool', def: true },
     },
   },
   vehicle: {
@@ -177,8 +182,11 @@ export const SCHEMA: Record<string, BlockSpec> = {
       end: { t: 'num', min: 0, max: 3600, def: -1, units: SECONDS },
       distance: { t: 'num', min: 0.1, max: 10, def: 1 },
       position: { t: 'vec3', def: null },
-      depth_of_field: { t: 'bool', def: false, planned: true },
-      motion_blur: { t: 'bool', def: false, planned: true },
+      depth_of_field: { t: 'bool', def: false },
+      aperture: { t: 'num', min: 0.7, max: 32, def: 2.8 },
+      focus: { t: 'num', min: -1, max: 10000, def: -1, units: METRES },
+      motion_blur: { t: 'bool', def: false },
+      shutter: { t: 'num', min: 1, max: 360, def: 180, units: { deg: 1 } },
     },
   },
   audio: {

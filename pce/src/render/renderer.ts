@@ -3,25 +3,40 @@
 // Frame graph:
 //   shadow cascades (depth) ─┐
 //   scene: sky, instanced meshes, precipitation ─► HDR (MSAA, resolved)
+//                        └─► G-buffer (distance, reflectivity, normal)
+//   post (each optional): reflections ─► depth of field ─► camera motion blur
 //   bloom: downsample chain ─► upsample chain
 //   composite: HDR + bloom ─► exposure ─► style tone curve ─► screen or texture
+//   (export: N sub-frames inside the shutter are averaged by the composite's blend)
 import { add, frustumPlanes, invert, lookAt, multiply, norm, ortho, perspective, scale, sub, type Vec3 } from '../core/math.ts';
 import { getMesh, selectLod, type MeshKind } from '../geometry/meshes.ts';
 import { STYLES, type Style } from '../psl/compile.ts';
-import type { FrameState } from '../timeline/evaluate.ts';
+import type { CameraState, FrameState } from '../timeline/evaluate.ts';
 import { MAT, type Obj } from '../world/object.ts';
+import { lensParams } from './lens.ts';
 import { FLOATS_PER_LIGHT, packLights } from './lights.ts';
-import { BLOOM, CASCADES, COMPOSITE, MAX_LIGHTS, MESH, PRECIP, SHADOW, SKY } from './shaders.ts';
+import { BLOOM, CASCADES, COMPOSITE, MAX_LIGHTS, MESH, POST, PRECIP, SHADOW, SKY } from './shaders.ts';
 
 export type LodMode = 'adaptive' | 'low' | 'medium' | 'high' | number;
+
+export interface RenderOptions {
+  /** Headless output size (ignored with a canvas). */
+  size?: { width: number; height: number };
+  /** Camera at shutter open: enables screen-space camera motion blur if the camera asks for it. */
+  shutterFrom?: CameraState;
+  /** Export motion blur: this is sub-frame `index` of `count`, averaged into the output. */
+  accumulate?: { index: number; count: number };
+}
 
 export interface RenderStats {
   triangles: number; instances: number; drawCalls: number; culled: number; lodBias: number;
   lights: number; shadowCasters: number;
+  /** Post passes run this frame, e.g. ['reflect', 'dof']. */
+  post: string[];
 }
 
 const FLOATS_PER_INSTANCE = 12;
-const UNIFORM_FLOATS = 100;
+const UNIFORM_FLOATS = 124;
 const SAMPLES = 4;
 const HDR: GPUTextureFormat = 'rgba16float';
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
@@ -48,7 +63,10 @@ export class Renderer {
   private compLayout: GPUBindGroupLayout;
   private shadowBinds: GPUBindGroup[] = [];
   private sceneBind: GPUBindGroup | null = null;
-  private compBind: GPUBindGroup | null = null;
+  /** Bind groups keyed by which texture holds the current image: 0 = hdr, 1 = post. */
+  private compBinds: GPUBindGroup[] = [];
+  private postBinds: GPUBindGroup[] = [];
+  private bloomFirst: GPUBindGroup[] = [];
   private bloomBinds: { down: GPUBindGroup[]; up: GPUBindGroup[] } = { down: [], up: [] };
   private linear: GPUSampler;
   private compare: GPUSampler;
@@ -60,6 +78,10 @@ export class Renderer {
   private downPipe: GPURenderPipeline;
   private upPipe: GPURenderPipeline;
   private compPipe: GPURenderPipeline;
+  private accumPipe: GPURenderPipeline;
+  private reflectPipe: GPURenderPipeline;
+  private dofPipe: GPURenderPipeline;
+  private motionPipe: GPURenderPipeline;
 
   private meshes = new Map<string, GpuMesh>();
   private instBuf: GPUBuffer | null = null;
@@ -67,6 +89,9 @@ export class Renderer {
   private msaa: GPUTexture | null = null;
   private depth: GPUTexture | null = null;
   private hdr: GPUTexture | null = null;
+  private post: GPUTexture | null = null;
+  private gbufMsaa: GPUTexture | null = null;
+  private gbuf: GPUTexture | null = null;
   private bloom: GPUTexture | null = null;
   private bloomViews: GPUTextureView[] = [];
   private offscreen: GPUTexture | null = null;
@@ -91,8 +116,8 @@ export class Renderer {
 
   /** Release everything this renderer owns, its GPU device included. */
   destroy() {
-    for (const t of [this.msaa, this.depth, this.hdr, this.bloom, this.offscreen, this.shadowTex]) t?.destroy();
-    this.msaa = this.depth = this.hdr = this.bloom = this.offscreen = this.shadowTex = null;
+    for (const t of [this.msaa, this.depth, this.hdr, this.post, this.gbufMsaa, this.gbuf, this.bloom, this.offscreen, this.shadowTex]) t?.destroy();
+    this.msaa = this.depth = this.hdr = this.post = this.gbufMsaa = this.gbuf = this.bloom = this.offscreen = this.shadowTex = null;
     this.instBuf?.destroy();
     this.instBuf = null;
     this.instData = new Float32Array(0);
@@ -158,14 +183,14 @@ export class Renderer {
     this.skyPipe = device.createRenderPipeline({
       layout: scenePL, multisample: ms,
       vertex: { module: sky, entryPoint: 'vs' },
-      fragment: { module: sky, entryPoint: 'fs', targets: [{ format: HDR }] },
+      fragment: { module: sky, entryPoint: 'fs', targets: [{ format: HDR }, { format: HDR }] },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     });
     const mesh = module(MESH);
     this.meshPipe = device.createRenderPipeline({
       layout: scenePL, multisample: ms,
       vertex: { module: mesh, entryPoint: 'vs', buffers: instanceBuffers },
-      fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: HDR }] },
+      fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: HDR }, { format: HDR }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     });
@@ -179,7 +204,7 @@ export class Renderer {
           color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
           alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
         },
-      }] },
+      }, { format: HDR, writeMask: 0 }] },
       primitive: { topology: 'line-list' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
     });
@@ -210,6 +235,27 @@ export class Renderer {
       vertex: { module: comp, entryPoint: 'vs' },
       fragment: { module: comp, entryPoint: 'fs', targets: [{ format: this.format }] },
     });
+    // Running average for export motion blur: out = src * k + dst * (1 - k), k = 1 / (i + 1).
+    this.accumPipe = device.createRenderPipeline({
+      layout: layout(this.compLayout),
+      vertex: { module: comp, entryPoint: 'vs' },
+      fragment: { module: comp, entryPoint: 'fs', targets: [{
+        format: this.format,
+        blend: {
+          color: { srcFactor: 'constant', dstFactor: 'one-minus-constant' },
+          alpha: { srcFactor: 'one', dstFactor: 'zero' },
+        },
+      }] },
+    });
+    const post = module(POST);
+    const postPipe = (entryPoint: string) => device.createRenderPipeline({
+      layout: layout(this.compLayout),
+      vertex: { module: post, entryPoint: 'vs' },
+      fragment: { module: post, entryPoint, targets: [{ format: HDR }] },
+    });
+    this.reflectPipe = postPipe('reflectFs');
+    this.dofPipe = postPipe('dofFs');
+    this.motionPipe = postPipe('motionFs');
   }
 
   private gpuMesh(kind: MeshKind, lod: number): GpuMesh {
@@ -245,12 +291,15 @@ export class Renderer {
 
   private targets(w: number, h: number) {
     if (this.hdr && this.hdr.width === w && this.hdr.height === h) return;
-    for (const t of [this.msaa, this.depth, this.hdr, this.bloom, this.offscreen]) t?.destroy();
+    for (const t of [this.msaa, this.depth, this.hdr, this.post, this.gbufMsaa, this.gbuf, this.bloom, this.offscreen]) t?.destroy();
     const size = { width: w, height: h };
     const RA = GPUTextureUsage.RENDER_ATTACHMENT, TB = GPUTextureUsage.TEXTURE_BINDING;
     this.msaa = this.device.createTexture({ size, sampleCount: SAMPLES, format: HDR, usage: RA });
     this.depth = this.device.createTexture({ size, sampleCount: SAMPLES, format: 'depth24plus', usage: RA });
     this.hdr = this.device.createTexture({ size, format: HDR, usage: RA | TB });
+    this.post = this.device.createTexture({ size, format: HDR, usage: RA | TB });
+    this.gbufMsaa = this.device.createTexture({ size, sampleCount: SAMPLES, format: HDR, usage: RA });
+    this.gbuf = this.device.createTexture({ size, format: HDR, usage: RA | TB });
     this.offscreen = this.canvas ? null : this.device.createTexture({ size, format: this.format, usage: RA | GPUTextureUsage.COPY_SRC });
     const bw = Math.max(1, w >> 1), bh = Math.max(1, h >> 1);
     const levels = Math.max(1, Math.min(6, Math.floor(Math.log2(Math.min(bw, bh))) - 2));
@@ -259,17 +308,21 @@ export class Renderer {
     const bind = (view: GPUTextureView) => this.device.createBindGroup({ layout: this.bloomLayout, entries: [
       { binding: 0, resource: view }, { binding: 1, resource: this.linear },
     ] });
-    const hdrView = this.hdr.createView();
+    const images = [this.hdr.createView(), this.post.createView()];
+    const gbufView = this.gbuf.createView();
     this.bloomBinds = {
-      down: this.bloomViews.map((_, i) => bind(i === 0 ? hdrView : this.bloomViews[i - 1])),
+      down: this.bloomViews.map((_, i) => bind(i === 0 ? images[0] : this.bloomViews[i - 1])),
       up: this.bloomViews.map((v) => bind(v)),
     };
-    this.compBind = this.device.createBindGroup({ layout: this.compLayout, entries: [
+    this.bloomFirst = images.map((v) => bind(v));
+    const fourBindings = (image: GPUTextureView, extra: GPUTextureView) => this.device.createBindGroup({ layout: this.compLayout, entries: [
       { binding: 0, resource: { buffer: this.uniform } },
-      { binding: 1, resource: hdrView },
+      { binding: 1, resource: image },
       { binding: 2, resource: this.linear },
-      { binding: 3, resource: this.bloomViews[0] },
+      { binding: 3, resource: extra },
     ] });
+    this.compBinds = images.map((v) => fourBindings(v, this.bloomViews[0]));
+    this.postBinds = images.map((v) => fourBindings(v, gbufView));
   }
 
   /** Adaptive quality: nudge the LOD bias towards a 60 fps frame budget. */
@@ -278,7 +331,8 @@ export class Renderer {
     else if (ms < 14) this.adaptiveBias = Math.min(1, this.adaptiveBias + 0.01);
   }
 
-  render(frame: FrameState, statics: Obj[], style: Style, lodMode: LodMode, size?: { width: number; height: number }): RenderStats {
+  render(frame: FrameState, statics: Obj[], style: Style, lodMode: LodMode, opts: RenderOptions = {}): RenderStats {
+    const size = opts.size;
     let w: number, h: number;
     if (this.canvas) {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -383,6 +437,17 @@ export class Renderer {
     u.set([split, cascades[0]?.texel ?? 0, cascades[1]?.texel ?? 0, shadowsOn ? 1 : 0], 92);
     // Bloom: a small share of the blurred image (the up chain sums all levels, hence the divide).
     u.set([lightCount, (0.02 + 0.1 * env.bloom) / this.bloomViews.length, shadowFar, 0], 96);
+    // Post effects for this frame.
+    const styleId = STYLES.indexOf(style);
+    const reflect = env.reflections && styleId >= 2;
+    const lens = lensParams(camera, h);
+    const shutterFrom = camera.motionBlur ? opts.shutterFrom : undefined;
+    const shutterVP = shutterFrom
+      ? multiply(perspective(shutterFrom.fov, aspect, 0.3, 8000), lookAt(shutterFrom.eye, shutterFrom.target))
+      : viewProj;
+    u.set(shutterVP, 100);
+    u.set([lens.focus, lens.scale, lens.max, 0], 116);
+    u.set([1, 0, 0, 0], 120);
     this.device.queue.writeBuffer(this.uniform, 0, u);
 
     // ---- encode -------------------------------------------------------------------------
@@ -411,6 +476,9 @@ export class Renderer {
       colorAttachments: [{
         view: this.msaa!.createView(), resolveTarget: this.hdr!.createView(),
         loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: 1 },
+      }, {
+        view: this.gbufMsaa!.createView(), resolveTarget: this.gbuf!.createView(),
+        loadOp: 'clear', storeOp: 'discard', clearValue: { r: 60000, g: 0, b: 0, a: 1 },
       }],
       depthStencilAttachment: { view: this.depth!.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 1 },
     });
@@ -433,17 +501,41 @@ export class Renderer {
       pass.draw(3);
       pass.end();
     };
+    // Post chain: ping-pong between hdr (0) and post (1).
+    const postPasses: [string, GPURenderPipeline][] = [];
+    if (reflect) postPasses.push(['reflect', this.reflectPipe]);
+    if (lens.on) postPasses.push(['dof', this.dofPipe]);
+    if (shutterFrom) postPasses.push(['motion', this.motionPipe]);
+    const images = [this.hdr!, this.post!];
+    let cur = 0;
+    for (const [, pipe] of postPasses) {
+      fullscreen(images[1 - cur].createView(), pipe, this.postBinds[cur], 'clear');
+      cur = 1 - cur;
+    }
+
     const levels = this.bloomViews.length;
-    for (let i = 0; i < levels; i++) fullscreen(this.bloomViews[i], this.downPipe, this.bloomBinds.down[i], 'clear');
+    for (let i = 0; i < levels; i++) fullscreen(this.bloomViews[i], this.downPipe, i === 0 ? this.bloomFirst[cur] : this.bloomBinds.down[i], 'clear');
     for (let i = levels - 1; i > 0; i--) fullscreen(this.bloomViews[i - 1], this.upPipe, this.bloomBinds.up[i], 'load');
     const out = (this.ctx ? this.ctx.getCurrentTexture() : this.offscreen!).createView();
-    fullscreen(out, this.compPipe, this.compBind!, 'clear');
+    const acc = opts.accumulate;
+    if (acc && acc.index > 0) {
+      const pass = enc.beginRenderPass({ colorAttachments: [{ view: out, loadOp: 'load', storeOp: 'store' }] });
+      const k = 1 / (acc.index + 1);
+      pass.setPipeline(this.accumPipe);
+      pass.setBlendConstant({ r: k, g: k, b: k, a: k });
+      pass.setBindGroup(0, this.compBinds[cur]);
+      pass.draw(3);
+      pass.end();
+    } else {
+      fullscreen(out, this.compPipe, this.compBinds[cur], 'clear');
+    }
     this.device.queue.submit([enc.finish()]);
 
-    const passes = shadowDraws.length + 1 + levels * 2;
+    const passes = shadowDraws.length + 1 + levels * 2 + postPasses.length;
     return {
       triangles, instances: n, culled, lodBias: bias, lights: lightCount, shadowCasters,
       drawCalls: mainDraws.length + shadowDraws.reduce((s, d) => s + d.length, 0) + 1 + (drops ? 1 : 0) + passes - 1,
+      post: postPasses.map(([name]) => name),
     };
   }
 
