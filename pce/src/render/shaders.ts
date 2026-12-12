@@ -1,11 +1,14 @@
 // WGSL. The scene is rendered in linear HDR; a composite pass applies bloom, exposure and the
 // style's tone curve. The style is a rendering layer: the same world, cameras and materials go
 // through different shading paths (0 low_poly, 1 cel, 2 stylized, 3 realistic, 4 cinematic).
+// Depth is reversed (1 near, 0 at infinity) in a float buffer: test 'greater'.
+
+import { FAR_BLEND, PATCH_GRID, TERRAIN_WGSL } from '../world/terrain.ts';
 
 export const MAX_LIGHTS = 64;
 export const CASCADES = 2;
 
-const UNIFORMS = /* wgsl */ `
+export const UNIFORMS = /* wgsl */ `
 struct U {
   viewProj: mat4x4f,
   invViewProj: mat4x4f,
@@ -21,7 +24,11 @@ struct U {
   lighting: vec4f,  // light count, bloom amount, far fade distance, -
   shutterVP: mat4x4f, // view-projection at shutter open (camera motion blur)
   lens: vec4f,      // focus distance (m), CoC scale (px), max CoC (px), effect flags
-  post: vec4f,      // reflection strength, -, -, -
+  post: vec4f,      // reflection strength, wind 0..1, -, -
+  terrain: vec4f,   // grid origin x, origin z, cell size (m), grid samples per side
+  terrain2: vec4f,  // enabled, detail amplitude (m), road bed half width, road profile spacing
+  terrain3: vec4f,  // water level (m), relief (m), road profile samples, noise seed
+  terrain4: vec4f,  // lowest height, highest height, asphalt half width, snow cover 0..1
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -40,6 +47,15 @@ fn applyFog(c: vec3f, d: f32) -> vec3f {
   let f = exp(-pow(d * u.fogColor.w, 2.0));
   return mix(u.fogColor.rgb, c, f);
 }
+// Sky radiance in a direction (no stars): used by the sky itself and by every reflection.
+fn skyColor(dir: vec3f) -> vec3f {
+  let h = max(dir.y, 0.0);
+  var c = mix(u.fogColor.rgb, u.zenith.rgb, pow(h, 0.45));
+  let sd = max(dot(dir, normalize(u.sunDir.xyz)), 0.0);
+  c += u.sunColor.rgb * (pow(sd, 1500.0) * 40.0 + pow(sd, 10.0) * 0.2) * u.sunDir.w * skyClear();
+  return c;
+}
+fn skyClear() -> f32 { return 1.0 - min(u.precip.x * 1.5 + u.fogColor.w * 150.0, 0.9); }
 `;
 
 // Bindings shared by every pass that draws into the HDR scene target.
@@ -52,6 +68,8 @@ struct Light {
 @group(0) @binding(1) var shadowMap: texture_depth_2d_array;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
 @group(0) @binding(3) var<storage, read> lights: array<Light>;
+@group(0) @binding(4) var heightTex: texture_2d<f32>;
+@group(0) @binding(5) var roadTex: texture_2d<f32>;
 `;
 
 export const SKY = UNIFORMS + SCENE_BINDINGS + /* wgsl */ `
@@ -70,13 +88,9 @@ struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
 @fragment fn fs(inp: VO) -> SceneOut {
   let w = u.invViewProj * vec4f(inp.ndc, 1.0, 1.0);
   let dir = normalize(w.xyz / w.w - u.camPos.xyz);
-  let h = max(dir.y, 0.0);
-  var c = mix(u.fogColor.rgb, u.zenith.rgb, pow(h, 0.45));
-  let sd = max(dot(dir, normalize(u.sunDir.xyz)), 0.0);
-  let clear = 1.0 - min(u.precip.x * 1.5 + u.fogColor.w * 150.0, 0.9);
-  c += u.sunColor.rgb * (pow(sd, 1500.0) * 40.0 + pow(sd, 10.0) * 0.2) * u.sunDir.w * clear;
+  var c = skyColor(dir);
   let star = step(0.9975, hash13(floor(dir * 420.0)));
-  c += vec3f(star) * u.sunColor.w * smoothstep(0.0, 0.25, h) * clear * 1.5;
+  c += vec3f(star) * u.sunColor.w * smoothstep(0.0, 0.25, max(dir.y, 0.0)) * skyClear() * 1.5;
   return SceneOut(vec4f(c, 1.0), vec4f(SKY_DIST, 0.0, 0.0, 1.0));
 }
 `;
@@ -105,28 +119,11 @@ export const SHADOW = INSTANCE_IO + /* wgsl */ `
 }
 `;
 
-export const MESH = UNIFORMS + SCENE_BINDINGS + INSTANCE_IO + /* wgsl */ `
-struct VOut {
-  @builtin(position) pos: vec4f,
-  @location(0) wp: vec3f,
-  @location(1) n: vec3f,
-  @location(2) col: vec3f,
-  @location(3) @interpolate(flat) mat: vec2f,
-};
-@vertex fn vs(v: VIn) -> VOut {
-  let c = cos(v.i0.w);
-  let s = sin(v.i0.w);
-  let wp = worldPos(v);
-  let nl = v.nrm / max(v.i1.xyz, vec3f(1e-4));
-  var o: VOut;
-  o.pos = u.viewProj * vec4f(wp, 1.0);
-  o.wp = wp;
-  o.n = normalize(vec3f(c * nl.x + s * nl.z, nl.y, -s * nl.x + c * nl.z));
-  o.col = v.i2.rgb;
-  o.mat = vec2f(v.i2.w, v.i1.w);
-  return o;
-}
-
+/**
+ * Lighting shared by every lit surface (meshes, terrain, water): cascaded sun shadows,
+ * mountain shadows from the heightfield, GGX, point and spot lights.
+ */
+const SHADING = TERRAIN_WGSL + /* wgsl */ `
 // Cascaded shadow lookup with a 3x3 PCF kernel. Returns 1 for lit, 0 for shadowed.
 fn sunShadow(wp: vec3f, n: vec3f, dist: f32) -> f32 {
   if (u.shadow.w < 0.5) { return 1.0; }
@@ -162,6 +159,24 @@ fn ggx(n: vec3f, V: vec3f, L: vec3f, rough: f32, f0: vec3f) -> vec3f {
   return D * G * F / max(4.0 * nl * nv, 1e-3) * nl;
 }
 
+// Shadows cast by the terrain: march the heightfield towards the sun (the terrain is not in the
+// shadow cascades, which keeps them for objects and free of self-shadowing artefacts).
+fn terrainShadow(wp: vec3f) -> f32 {
+  if (!terrainOn()) { return 1.0; }
+  let L = normalize(u.sunDir.xyz);
+  var t = 12.0;
+  var lit = 1.0;
+  for (var i = 0; i < 32; i++) {
+    let p = wp + L * t;
+    if (p.y > u.terrain4.y) { break; }
+    let h = gridH(p.xz);
+    lit = min(lit, clamp((p.y - h) / (t * 0.04) + 0.5, 0.0, 1.0));
+    if (lit <= 0.0) { break; }
+    t = t * 1.22 + u.terrain.z * 0.5;
+  }
+  return lit;
+}
+
 struct PointLight { diffuse: vec3f, spec: vec3f };
 
 // Point and spot lights selected for this frame (street lamps, headlights, tail lights).
@@ -193,6 +208,57 @@ fn pointLights(wp: vec3f, n: vec3f, V: vec3f, rough: f32, f0: vec3f, realistic: 
 }
 
 struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
+`;
+
+/** Ground cover of the terrain: grass, rock on steep slopes, snow up high, sand by the water, the road. */
+const TERRAIN_SURFACE = /* wgsl */ `
+struct TerrainSurf { albedo: vec3f, road: f32 };
+fn terrainSurface(wp: vec3f, n: vec3f) -> TerrainSurf {
+  let relief = max(u.terrain3.y, 1.0);
+  let alt = (wp.y - u.terrain4.x) / relief;
+  let slope = 1.0 - n.y;
+  let p = wp.xz;
+  let v1 = noise2(p / 37.0, 7u);
+  let v2 = noise2(p / 230.0, 11u);
+  let v3 = noise2(p / 7.0, 13u);
+  // Grass from lush to dry, with patches at several scales.
+  let dry = clamp(smoothstep(0.35, 0.85, v2) * 0.7 + alt * 0.5 + (v1 - 0.5) * 0.3, 0.0, 1.0);
+  var c = mix(vec3f(0.035, 0.075, 0.022), vec3f(0.13, 0.115, 0.05), dry);
+  c *= 0.7 + 0.35 * v1 + 0.25 * v3;
+  // Rock where it is steep, more of it higher up.
+  let rockMix = smoothstep(0.17, 0.3, slope + (v1 - 0.5) * 0.14 + smoothstep(0.5, 0.85, alt) * 0.12);
+  let rock = mix(vec3f(0.1, 0.095, 0.085), vec3f(0.11, 0.085, 0.065), v2) * (0.6 + 0.4 * v3 + 0.3 * v1) * (1.0 - 0.3 * smoothstep(0.4, 0.8, slope));
+  c = mix(c, rock, rockMix);
+  // Sand and wet mud along the shore.
+  let water = u.terrain3.x;
+  if (water > -1e5) {
+    let above = wp.y - water;
+    let shore = 1.0 - smoothstep(0.2, 0.9 + v1 * 1.2, above);
+    c = mix(c, vec3f(0.27, 0.24, 0.18) * (0.8 + 0.35 * v3), shore * (1.0 - rockMix * 0.6));
+    c *= 1.0 - 0.4 * (1.0 - smoothstep(0.0, 0.35, above));
+  }
+  // Snow above the snow line on gentle slopes; down to the valleys while it snows.
+  let line = mix(0.8, -0.2, u.terrain4.w);
+  let snow = smoothstep(line, line + 0.04, alt + (v1 - 0.5) * 0.12) * smoothstep(0.36, 0.2, slope + (v3 - 0.5) * 0.1);
+  c = mix(c, vec3f(0.7, 0.73, 0.78), snow);
+  // The road: asphalt, gravel shoulders, lane markings.
+  var road = 0.0;
+  let ax = abs(wp.x);
+  if (ax < u.terrain2.z) {
+    let half = u.terrain4.z;
+    let asphalt = 1.0 - smoothstep(half - 0.05, half + 0.05, ax);
+    c = mix(vec3f(0.17, 0.16, 0.14) * (0.8 + 0.4 * v3), vec3f(0.035, 0.035, 0.04), asphalt);
+    let centre = step(ax, 0.09) * step(fract(wp.z / 12.0), 0.25);
+    let edge = step(abs(ax - (half - 0.35)), 0.08);
+    c = mix(c, vec3f(0.72, 0.72, 0.68), max(centre, edge) * asphalt);
+    c = mix(c, vec3f(0.8, 0.82, 0.86), snow * 0.5);
+    road = asphalt;
+  }
+  return TerrainSurf(c, road);
+}
+`;
+
+const MESH_FS = /* wgsl */ `
 @fragment fn fs(inp: VOut) -> SceneOut {
   let style = styleId();
   let V = normalize(u.camPos.xyz - inp.wp);
@@ -203,9 +269,19 @@ struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
   if (style == 0u) { n = nf; }
   let L = normalize(u.sunDir.xyz);
   let night = u.sunColor.w;
-  let mat = u32(inp.mat.x + 0.5);
+  var mat = u32(inp.mat.x + 0.5);
   var base = inp.col;
   var emis = inp.col * inp.mat.y * mix(0.25, 1.0, night);
+  // Terrain (5): ground cover from height and slope; its road shades like the city's asphalt (4).
+  if (mat == 5u) {
+    // Fine relief below the mesh resolution: a noise slope added to the normal up close.
+    let q = inp.wp.xz / 3.0;
+    let dn = vec2f(noise2(q, 31u) - noise2(q + vec2f(0.37, 0.0), 31u), noise2(q, 31u) - noise2(q + vec2f(0.0, 0.37), 31u));
+    n = normalize(n + vec3f(dn.x, 0.0, dn.y) * 0.5 * (1.0 - smoothstep(30.0, 120.0, dist)));
+    let ts = terrainSurface(inp.wp, n);
+    base = ts.albedo;
+    if (ts.road > 0.5) { mat = 4u; }
+  }
 
   // Procedural facade windows: no textures, just a function of world position.
   if (mat == 3u && abs(n.y) < 0.5) {
@@ -228,8 +304,9 @@ struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
   if (mat == 2u) { rough = 0.15; }
   if (mat == 3u) { rough = 0.45; }
   if (mat == 4u) { rough = mix(0.85, 0.08, u.params.y); albedo *= mix(1.0, 0.5, u.params.y); }
+  if (mat == 5u) { rough = mix(0.9, 0.55, u.params.y); albedo *= mix(1.0, 0.75, u.params.y); }
 
-  let sh = sunShadow(inp.wp, n, dist);
+  let sh = min(sunShadow(inp.wp, n, dist), terrainShadow(inp.wp));
   let ndl = max(dot(n, L), 0.0);
   let skyAmb = u.zenith.rgb * 0.6 + u.fogColor.rgb * 0.4;
   let amb = mix(skyAmb * 0.35, skyAmb, n.y * 0.5 + 0.5);
@@ -253,9 +330,10 @@ struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
       + sun * pow(max(dot(n, H), 0.0), 48.0) * 0.3 * sh + pl.spec;
   } else {
     let nv = max(dot(n, V), 1e-3);
-    let Fv = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0);
+    // Schlick with roughness: rough surfaces (grass, rock, concrete) don't turn into mirrors at grazing angles.
+    let Fv = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
     let R = reflect(-V, n);
-    let env = mix(u.fogColor.rgb, u.zenith.rgb, clamp(R.y, 0.0, 1.0));
+    let env = mix(u.fogColor.rgb, u.zenith.rgb, clamp(R.y, 0.0, 1.0)) * mix(1.0, 0.3, f32(mat == 5u));
     c = albedo * (1.0 - Fv) * (amb + sun * ndl * sh + pl.diffuse)
       + ggx(n, V, L, rough, f0) * sun * sh + pl.spec
       + env * Fv * (1.0 - rough * 0.7);
@@ -265,8 +343,129 @@ struct SceneOut { @location(0) color: vec4f, @location(1) gbuf: vec4f };
   if (mat == 4u) { refl = u.params.y * 0.9; }
   if (mat == 1u) { refl = 0.35; }
   if (mat == 2u) { refl = 0.25; }
+  if (mat == 5u) { refl = u.params.y * 0.12; }
   refl *= exp(-pow(dist * u.fogColor.w, 2.0));
   return SceneOut(vec4f(applyFog(c + emis, dist), 1.0), vec4f(dist, refl, n.x, n.z));
+}
+`;
+
+const VOUT = /* wgsl */ `
+struct VOut {
+  @builtin(position) pos: vec4f,
+  @location(0) wp: vec3f,
+  @location(1) n: vec3f,
+  @location(2) col: vec3f,
+  @location(3) @interpolate(flat) mat: vec2f,
+};
+`;
+
+/** Instanced meshes (vs) and terrain patches (terrainVs), one fragment shader for both. */
+export const MESH = UNIFORMS + SCENE_BINDINGS + SHADING + TERRAIN_SURFACE + INSTANCE_IO + VOUT + /* wgsl */ `
+@vertex fn vs(v: VIn) -> VOut {
+  let c = cos(v.i0.w);
+  let s = sin(v.i0.w);
+  let wp = worldPos(v);
+  let nl = v.nrm / max(v.i1.xyz, vec3f(1e-4));
+  var o: VOut;
+  o.pos = u.viewProj * vec4f(wp, 1.0);
+  o.wp = wp;
+  o.n = normalize(vec3f(c * nl.x + s * nl.z, nl.y, -s * nl.x + c * nl.z));
+  o.col = v.i2.rgb;
+  o.mat = vec2f(v.i2.w, v.i1.w);
+  return o;
+}
+
+// A terrain patch: a ${PATCH_GRID}x${PATCH_GRID} grid placed and scaled per instance, lifted to the
+// terrain height (the same function as on the CPU). Skirt vertices hang below the edges.
+@vertex fn terrainVs(@location(0) uvs: vec3f, @location(1) tile: vec4f) -> VOut {
+  let xz = tile.xy + uvs.xy * tile.z;
+  let eps = tile.z / ${PATCH_GRID}.0;
+  let h = terrainH(xz) - uvs.z * (tile.z * 0.03 + 1.0);
+  let wp = vec3f(xz.x, h, xz.y);
+  var o: VOut;
+  o.pos = u.viewProj * vec4f(wp, 1.0);
+  o.wp = wp;
+  o.n = terrainNormal(xz, max(eps, 1.0));
+  o.col = vec3f(0.0);
+  o.mat = vec2f(5.0, 0.0);
+  return o;
+}
+` + MESH_FS;
+
+/**
+ * Water: one quad over the terrain at the water level. Wind-driven waves in the normal, sky
+ * and sun reflected by Fresnel, light absorbed with depth (the bottom shows through in the
+ * shallows), foam on the shore. Blended over what is below; the G-buffer marks it as water
+ * so the reflection pass can swap the reflected sky for what the screen actually shows.
+ */
+export const WATER = UNIFORMS + SCENE_BINDINGS + SHADING + /* wgsl */ `
+struct WO { @builtin(position) pos: vec4f, @location(0) wp: vec3f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> WO {
+  var q = array<vec2f, 6>(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));
+  // The grid plus the blend into the far hills, which always stand above the water.
+  let size = -2.0 * u.terrain.x + ${2 * FAR_BLEND}.0;
+  let xz = (q[i] - 0.5) * size;
+  let wp = vec3f(xz.x, u.terrain3.x, xz.y);
+  var o: WO;
+  o.pos = u.viewProj * vec4f(wp, 1.0);
+  o.wp = wp;
+  return o;
+}
+
+// Sum of directional waves: returns the slope (dh/dx, dh/dz).
+fn waveSlope(p: vec2f, t: f32, dist: f32) -> vec2f {
+  let wind = 0.25 + u.post.y;
+  var s = vec2f(0.0);
+  var dir = normalize(vec2f(0.8, 0.6));
+  var len = 9.0;
+  var amp = 0.05 * wind;
+  for (var i = 0; i < 6; i++) {
+    let k = 6.2832 / len;
+    let c = sqrt(9.81 / k);
+    let phase = dot(dir, p) * k - c * t + f32(i) * 1.7;
+    // Fade waves smaller than a few pixels: no shimmering in the distance.
+    let fade = 1.0 - smoothstep(len * 40.0, len * 120.0, dist);
+    s += dir * cos(phase) * amp * k * fade;
+    dir = vec2f(dir.x * 0.73 - dir.y * 0.68, dir.x * 0.68 + dir.y * 0.73);
+    len *= 0.62;
+    amp *= 0.6;
+  }
+  // Rain rings: small fast ripples while it rains.
+  let r = u.precip.x * (1.0 - smoothstep(20.0, 60.0, dist));
+  s += vec2f(sin(p.x * 11.0 + t * 9.0) + sin(p.y * 13.0 - t * 7.0), cos(p.y * 12.0 + t * 8.0) + sin(p.x * 9.0 - t * 6.0)) * 0.03 * r;
+  return s;
+}
+
+@fragment fn fs(inp: WO) -> SceneOut {
+  let wp = inp.wp;
+  let dist = length(u.camPos.xyz - wp);
+  let V = normalize(u.camPos.xyz - wp);
+  let ground = terrainH(wp.xz);
+  let depth = wp.y - ground;
+  if (depth <= 0.0) { discard; }
+  let t = u.camPos.w;
+  let sl = waveSlope(wp.xz, t, dist);
+  let n = normalize(vec3f(-sl.x, 1.0, -sl.y));
+  let nv = max(dot(n, V), 1e-3);
+  let F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+  let R = reflect(-V, n);
+  let L = normalize(u.sunDir.xyz);
+  let sh = min(sunShadow(wp, n, dist), terrainShadow(wp));
+  let sun = u.sunColor.rgb * u.sunDir.w;
+  let skyAmb = u.zenith.rgb * 0.6 + u.fogColor.rgb * 0.4;
+  // Body colour: light scattered in the water, greener in the shallows.
+  let body = mix(vec3f(0.02, 0.09, 0.09), vec3f(0.004, 0.025, 0.035), smoothstep(0.5, 8.0, depth)) * (skyAmb + sun * 0.35 * sh);
+  let glint = ggx(n, V, L, 0.06, vec3f(0.02)) * sun * sh;
+  var c = body * (1.0 - F) + skyColor(R) * F + glint;
+  var a = max(0.3 + 0.7 * (1.0 - exp(-depth * 0.8)), F);
+  // Foam where the water is shallow, broken up by noise and moving with the waves.
+  let foamN = noise2(wp.xz * 0.9 + vec2f(t * 0.3, -t * 0.2), 21u) * 0.6 + noise2(wp.xz * 3.1 - vec2f(t * 0.5, 0.0), 23u) * 0.4;
+  let foam = (1.0 - smoothstep(0.0, 0.12 + 0.3 * foamN, depth)) * smoothstep(0.4, 0.7, foamN) * 0.8;
+  c = mix(c, vec3f(0.8, 0.82, 0.8) * (skyAmb + sun * sh * 0.5 + 0.02), foam);
+  a = max(a, foam);
+  let refl = F * a * (1.0 - foam) * exp(-pow(dist * u.fogColor.w, 2.0));
+  // Water is marked by reflectivity >= 2 (2 + the weight of the reflected sky).
+  return SceneOut(vec4f(applyFog(c, dist), a), vec4f(dist, 2.0 + refl, n.x, n.z));
 }
 `;
 
@@ -430,6 +629,11 @@ fn toUv(p: vec3f, vp: mat4x4f) -> vec3f {
       hit = colorAt(sh);
       break;
     }
+  }
+  if (g.y >= 2.0) {
+    // Water already reflects the sky: where the ray hits something, swap that sky for it.
+    let w = (g.y - 2.0) * found * u.post.x;
+    return vec4f(max(base + (min(hit, vec3f(32.0)) - skyColor(R)) * w, vec3f(0.0)), 1.0);
   }
   let nv = max(dot(-rd, n), 0.0);
   let fresnel = 0.04 + 0.96 * pow(1.0 - nv, 5.0);

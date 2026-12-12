@@ -1,4 +1,4 @@
-# PSL: Procedural Scene Language, справочник v0.2
+# PSL: Procedural Scene Language, справочник v0.3
 
 ```text
 document := block*
@@ -25,13 +25,23 @@ value    := 12 | 12.5 | 35mm | 2min | "text" | ident | 23:30 | [x, y, z]
 
 | Свойство | Тип | По умолчанию |
 |---|---|---|
-| `type` | `procedural_city` `open_field` | `procedural_city` |
+| `type` | `procedural_city` (город), `open_field` (равнина), `landscape` (горы, долины, озёра) | `procedural_city` |
 | `area` | метры, сторона квадрата (`m`, `km`) | 1000 |
-| `buildings` | 0–20000 | 300 |
-| `architecture` | `modern` `classic` `mixed` | `modern` |
-| `density` | 0–1 | 0.7 |
-| `trees` | 0–1 | 0.3 |
+| `buildings` | 0–20000; только город | 300 |
+| `architecture` | `modern` `classic` `mixed`; только город | `modern` |
+| `density` | 0–1; только город | 0.7 |
+| `trees` | 0–1: деревья и камни (на `landscape` — леса по склонам до границы леса) | 0.3 |
 | `road_width` | метры | 14 |
+| `height` | перепад рельефа, м (0–4000); только `landscape` | 400 |
+| `erosion` | 0–1: гидравлическая эрозия, промоины и конусы выноса; только `landscape` | 0.5 |
+| `water` | `true` `false`: озёра в низинах; только `landscape` | `false` |
+| `water_level` | уровень воды, м (рельеф лежит примерно от 0 до `height`); по умолчанию — авто: заливаются нижние котловины; только `landscape` | авто |
+
+Свойство чужого типа мира не ошибка, а предупреждение: `'height' only applies to type: landscape`.
+
+**`landscape`.** Рельеф — карта высот (хребты, холмы, котловины, долина под дорогу) после капельной гидравлической эрозии плюс мелкий шум, одинаковый на CPU и GPU. Дорога проходит по оси Z при `x = 0`: уклон не круче 4 %, по низинам — по насыпи над водой, через хребты — выемкой. Мир не кончается: за краем `area` рельеф переходит в пологие холмы до горизонта. Камни — SDF-геометрия. Растительность подгружается кусками 64×64 м вокруг камеры; дальние деревья и камни прореживаются. В экспорте подгружается всё видимое, поэтому кадр не зависит от скорости машины.
+
+**Высоты от земли.** На `open_field` и `landscape` координата `y` у `object.position` и у `camera.position` (для `static`) отсчитывается от поверхности земли в этой точке: `[100, 2, 300]` — 2 м над склоном, где бы он ни был. На `landscape` камера не опускается под землю и под воду.
 
 ## environment
 
@@ -52,7 +62,7 @@ value    := 12 | 12.5 | 35mm | 2min | "text" | ident | 23:30 | [x, y, z]
 
 ## object("name")
 
-`shape` (`box` `sphere` `cylinder`), `position: [x, y, z]`, `size: [x, y, z]`, `rotation` (градусы), `color`, `material`, `emissive` (0–50).
+`shape` (`box` `sphere` `cylinder` `cone` `rock` — камень из SDF, форма зависит от имени), `position: [x, y, z]`, `size: [x, y, z]`, `rotation` (градусы), `color`, `material`, `emissive` (0–50).
 
 ## camera
 

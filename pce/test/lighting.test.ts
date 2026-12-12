@@ -40,7 +40,7 @@ test('spot lights carry their cone, point lights are marked omnidirectional', ()
 
 test('city lamps and vehicles emit lights; headlights follow the PSL switch', () => {
   const on = compile('scene("c") { world { area: 600 buildings: 50 } vehicle("car") { } }').scene!;
-  assert.ok(buildWorld(on).filter((o) => o.light?.night).length > 10);
+  assert.ok(buildWorld(on).statics.filter((o) => o.light?.night).length > 10);
   assert.equal(evaluate(on, 0).dynamic.filter((o) => o.light).length, 4);
   const off = compile('scene("c") { vehicle("car") { headlights: false } }').scene!;
   assert.equal(evaluate(off, 0).dynamic.filter((o) => o.light).length, 0);

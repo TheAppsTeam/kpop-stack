@@ -10,8 +10,7 @@ import { printDocument } from '../psl/printer.ts';
 import { Renderer, type LodMode } from '../render/renderer.ts';
 import type { Animations } from '../timeline/animate.ts';
 import { evaluate, shutterHalf } from '../timeline/evaluate.ts';
-import { buildWorld } from '../world/generate.ts';
-import type { Obj } from '../world/object.ts';
+import { buildWorld, streamChunks, type World } from '../world/generate.ts';
 
 const DEFAULT_PSL = `scene("Night City") {
     seed: 84721
@@ -76,7 +75,7 @@ for (const s of STYLES) styleSel.add(new Option(s, s));
 
 let scene: SceneDesc | null = null;
 let blocks: Block[] = [];
-let statics: Obj[] = [];
+let world: World = { statics: [], terrain: null, stream: null };
 let worldKey = '';
 let t = 0;
 let playing = true;
@@ -106,9 +105,10 @@ function load(next: SceneDesc) {
   const key = JSON.stringify([next.seed, next.world, next.objects]);
   if (key !== worldKey) {
     const t0 = performance.now();
-    statics = buildWorld(next);
+    world = buildWorld(next);
     worldKey = key;
-    statusEl.textContent = `world regenerated: ${statics.length} objects in ${(performance.now() - t0).toFixed(1)} ms`;
+    const terrain = world.terrain ? `, terrain ${world.terrain.n}² (${world.terrain.buildMs.toFixed(0)} ms)` : '';
+    statusEl.textContent = `world regenerated: ${world.statics.length} objects${terrain} in ${(performance.now() - t0).toFixed(1)} ms`;
   } else {
     statusEl.textContent = 'parameters updated (no regeneration)';
   }
@@ -229,7 +229,7 @@ exportBtn.onclick = async () => {
   const bar = $<HTMLProgressElement>('exProgress');
   const status = $('exStatus');
   const cancel = $<HTMLButtonElement>('exCancel');
-  const film = scene, world = statics;
+  const film = scene, filmWorld = world;
   exporting = new AbortController();
   exportBtn.disabled = true;
   cancel.disabled = false;
@@ -240,7 +240,7 @@ exportBtn.onclick = async () => {
   let exportRenderer: Renderer | null = null;
   try {
     exportRenderer = await Renderer.create(null);
-    const r = await exportFilm(exportRenderer, film, world, {
+    const r = await exportFilm(exportRenderer, film, filmWorld, {
       format, width, height, fps, style, lodMode, audio: $<HTMLInputElement>('exAudio').checked, signal: exporting.signal,
       onProgress: (p) => {
         bar.value = p.phase === 'frames' ? p.frame / p.frames : p.phase === 'mux' ? 1 : 0;
@@ -307,7 +307,9 @@ async function main() {
       const lodMode: LodMode = lodSel.value === 'scene' ? scene.quality : lodSel.value === 'adaptive' ? 'adaptive' : +lodSel.value;
       // Preview motion blur: screen-space, from the camera at shutter open (30 fps, its shutter angle).
       const shutterFrom = st.camera.motionBlur ? evaluate(scene, Math.max(0, t - shutterHalf(st.camera, 30))).camera : undefined;
-      const r = renderer.render(st, statics, style, lodMode, { shutterFrom });
+      // Streaming: a few new chunks per frame, nearest first (the rest come in the next frames).
+      const streamed = streamChunks(world, st, lodMode, 4);
+      const r = renderer.render(st, world, style, lodMode, { shutterFrom, chunks: streamed.chunks });
       renderer.feedFrameTime(dt * 1000);
       if (audio) audio.update(scene, st, audioOn);
       scrub.value = String(Math.round((t / scene.duration) * 1000));
@@ -316,7 +318,7 @@ async function main() {
       $('time').textContent = `${fmt(t)} / ${fmt(scene.duration)}`;
       hud.textContent = `${style} · ${fps.toFixed(0)} fps`;
       stats.textContent =
-        `objects    ${statics.length + st.dynamic.length}\n` +
+        `objects    ${world.statics.length + st.dynamic.length + streamed.chunks.reduce((n, c) => n + c.objs.length, 0)}\n` +
         `drawn      ${r.instances}\n` +
         `culled     ${r.culled}\n` +
         `triangles  ${r.triangles.toLocaleString('en')}\n` +
@@ -325,6 +327,8 @@ async function main() {
         `shadow obj ${r.shadowCasters}\n` +
         `lod bias   ${r.lodBias.toFixed(2)}\n` +
         `post       ${r.post.join(', ') || '-'}\n` +
+        (world.terrain ? `terrain    ${r.terrainPatches} patches\n` : '') +
+        (world.stream ? `chunks     ${r.chunks} in view, ${world.stream.cached} cached${streamed.pending ? `, ${streamed.pending} loading` : ''}\n` : '') +
         `seed       ${scene.seed}`;
     }
     requestAnimationFrame(frame);

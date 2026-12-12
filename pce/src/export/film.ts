@@ -9,7 +9,7 @@ import type { SceneDesc } from '../psl/compile.ts';
 import type { Style } from '../psl/compile.ts';
 import type { LodMode, Renderer } from '../render/renderer.ts';
 import { activeCamera, activeCameraIndex, evaluate, sceneAt, shutterHalf } from '../timeline/evaluate.ts';
-import type { Obj } from '../world/object.ts';
+import { streamChunks, type World } from '../world/generate.ts';
 import { avcCodec, muxMP4 } from './mp4.ts';
 import { muxWebM, type Packet, type VideoCodec } from './webm.ts';
 
@@ -79,7 +79,7 @@ function abortError(): DOMException {
   return new DOMException('Export cancelled', 'AbortError');
 }
 
-export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: Obj[], opts: ExportOptions): Promise<ExportResult> {
+export async function exportFilm(renderer: Renderer, scene: SceneDesc, world: World, opts: ExportOptions): Promise<ExportResult> {
   if (typeof VideoEncoder === 'undefined') throw new Error('This browser has no WebCodecs VideoEncoder.');
   const width = evenDown(opts.width), height = evenDown(opts.height), fps = opts.fps;
   const frames = Math.max(1, Math.round(scene.duration * fps));
@@ -176,12 +176,15 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: 
         times.forEach((tk, index) => {
           const st = evaluate(scene, tk);
           const slice = shutterHalf(st.camera, fps) / times.length;
-          renderer.render(st, statics, opts.style, opts.lodMode, {
+          renderer.render(st, world, opts.style, opts.lodMode, {
             size, accumulate: { index, count: times.length }, shutterFrom: evaluate(scene, Math.max(0, tk - slice)).camera,
+            chunks: streamChunks(world, st, opts.lodMode, Infinity).chunks,
           });
         });
       } else {
-        renderer.render(evaluate(scene, t), statics, opts.style, opts.lodMode, { size });
+        // Every chunk the frame needs is generated before it is rendered: no pop-in in a film.
+        const st = evaluate(scene, t);
+        renderer.render(st, world, opts.style, opts.lodMode, { size, chunks: streamChunks(world, st, opts.lodMode, Infinity).chunks });
       }
       const px = await renderer.readPixels();
       const frame = new VideoFrame(px.data, {

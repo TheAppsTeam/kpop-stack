@@ -2,7 +2,9 @@
 // function of (scene, t): scrubbing, looping and re-rendering always give the same frame.
 import { clamp, lerp3, norm, smoothstep, type Vec3 } from '../core/math.ts';
 import type { CameraDesc, EnvironmentDesc, SceneDesc } from '../psl/compile.ts';
-import { MAT, obj, type Obj } from '../world/object.ts';
+import { sceneObject } from '../world/generate.ts';
+import type { Obj } from '../world/object.ts';
+import { terrainFor, type Terrain } from '../world/terrain.ts';
 import { poseVehicle, vehiclePosition } from '../world/vehicles.ts';
 import { applyAnimations } from './animate.ts';
 
@@ -20,6 +22,8 @@ export interface EnvState {
   precip: number; precipSpeed: number; precipLength: number; windX: number;
   wetness: number; exposure: number;
   shadows: boolean; bloom: number; reflections: boolean;
+  /** Wind 0..1 (waves on water) and snow cover 0..1 (landscapes turn white while it snows). */
+  wind: number; snow: number;
 }
 export interface FrameState {
   t: number;
@@ -46,21 +50,26 @@ export function sceneAt(scene: SceneDesc, t: number): SceneDesc {
 
 export function evaluate(base: SceneDesc, t: number): FrameState {
   const scene = sceneAt(base, t);
+  const terrain = terrainFor(scene.seed, scene.world);
+  // Heights are measured from the ground: 0 on flat worlds, the terrain on landscapes.
+  const ground = (x: number, z: number) => (terrain ? terrain.heightAt(x, z) : 0);
   const dynamic: Obj[] = [];
   const sources: FrameState['sources'] = [];
   const positions = new Map<string, Vec3>();
   for (const v of scene.vehicles) {
     const p = vehiclePosition(v, scene.world.area, t);
+    p[1] = ground(p[0], p[2]);
     positions.set(v.name, p);
     dynamic.push(...poseVehicle(v, p, 0));
     sources.push({ name: v.name, pos: p, speed: v.speed });
   }
   for (const o of scene.objects) {
-    positions.set(o.name, o.position);
+    const instance = sceneObject(o, ground);
+    positions.set(o.name, instance.p);
     // Animated objects move every frame; static ones are part of the generated world.
-    if (o.anim) dynamic.push(obj(o.shape, o.position, o.size, o.color, MAT[o.material], o.emissive, (o.rotation * Math.PI) / 180));
+    if (o.anim) dynamic.push(instance);
   }
-  return { t, scene, camera: evalCamera(scene, t, positions), env: evalEnvironment(scene.environment), dynamic, sources };
+  return { t, scene, camera: evalCamera(scene, t, positions, terrain), env: evalEnvironment(scene.environment, terrain ? LANDSCAPE_AIR : 1), dynamic, sources };
 }
 
 const DEFAULT_CAMERA: CameraDesc = {
@@ -80,7 +89,7 @@ export function activeCamera(scene: SceneDesc, t: number): CameraDesc {
   return i < 0 ? { ...DEFAULT_CAMERA, end: scene.duration } : scene.cameras[i];
 }
 
-function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): CameraState {
+function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>, terrain: Terrain | null): CameraState {
   const cam = activeCamera(scene, t);
   const u = clamp((t - cam.start) / Math.max(cam.end - cam.start, 1e-3), 0, 1);
   const e = u * u * (3 - 2 * u);
@@ -93,7 +102,12 @@ function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): 
   };
   let eye: Vec3;
   switch (cam.movement) {
-    case 'static': eye = cam.position ?? off([18, 9, -22], [18, 9, -22], 0); break;
+    case 'static': {
+      // A given position is measured from the ground below it, like objects.
+      const p = cam.position;
+      eye = p ? [p[0], p[1] + (terrain ? terrain.heightAt(p[0], p[2]) : 0), p[2]] : off([18, 9, -22], [18, 9, -22], 0);
+      break;
+    }
     case 'crane_down': eye = off([10, 140, -90], [2.5, 3.2, -11], e); break;
     case 'crane_up': eye = off([2.5, 3.2, -11], [10, 140, -90], e); break;
     case 'dolly_in': eye = off([0, 4, -70], [0, 1.6, -8], e); break;
@@ -105,6 +119,10 @@ function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): 
       const a = 0.6 + e * Math.PI;
       eye = off([Math.sin(a) * 24, 8, Math.cos(a) * 24], [Math.sin(a) * 24, 8, Math.cos(a) * 24], 0);
     }
+  }
+  // Never under the ground or the water.
+  if (terrain) {
+    eye = [eye[0], Math.max(eye[1], terrain.heightAt(eye[0], eye[2]) + 1, (terrain.water ?? -Infinity) + 0.8), eye[2]];
   }
   // Vertical field of view of a full-frame (36x24 mm) sensor.
   const fov = 2 * Math.atan(12 / cam.lens);
@@ -118,7 +136,11 @@ function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): 
 
 const mix3 = (a: Vec3, b: Vec3, x: number): Vec3 => lerp3(a, b, clamp(x, 0, 1));
 
-export function evalEnvironment(env: EnvironmentDesc): EnvState {
+/** Landscapes are seen over kilometres: the same fog setting is thinner air there than in a city. */
+const LANDSCAPE_AIR = 0.3;
+
+/** `air` scales the fog density (1 in cities, thinner over landscapes). */
+export function evalEnvironment(env: EnvironmentDesc, air = 1): EnvState {
   const theta = ((env.time - 6) / 12) * Math.PI;
   const elev = Math.sin(theta);
   const night = smoothstep(0.12, -0.12, elev);
@@ -144,7 +166,7 @@ export function evalEnvironment(env: EnvironmentDesc): EnvState {
 
   return {
     sunDir: dir, sunIntensity, sunColor, night, zenith, horizon,
-    fogDensity: 0.0004 + env.fog * 0.008 + precip * 0.003 + (env.weather === 'fog' ? 0.012 : 0),
+    fogDensity: (0.0004 + env.fog * 0.008 + precip * 0.003 + (env.weather === 'fog' ? 0.012 : 0)) * air,
     precip,
     precipSpeed: snow ? 1.6 : 16,
     precipLength: snow ? 0.08 : 0.75,
@@ -154,6 +176,8 @@ export function evalEnvironment(env: EnvironmentDesc): EnvState {
     shadows: env.shadows,
     bloom: env.bloom,
     reflections: env.reflections,
+    wind: env.wind,
+    snow: snow ? Math.min(1, 0.4 + env.rain_intensity) : 0,
   };
 }
 

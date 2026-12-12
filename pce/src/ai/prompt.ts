@@ -6,7 +6,7 @@ function describeSpec(spec: (typeof SCHEMA)[string]['props'][string]): string {
   switch (spec.t) {
     case 'num': {
       const units = spec.units ? `, units: ${Object.keys(spec.units).join('/')}` : '';
-      const def = spec.def < 0 ? 'scene duration' : spec.def;
+      const def = spec.def < 0 && spec.auto ? spec.auto : spec.def;
       return `${spec.int ? 'integer' : 'number'} ${spec.min}..${spec.max}, default ${def}${units}`;
     }
     case 'enum': return `${spec.values.join(' | ')}, default ${spec.def}`;
@@ -38,12 +38,17 @@ export function systemPrompt(): string {
 - A block is \`kind { ... }\` or \`kind("name") { ... }\`; properties are \`key: value\`, one per line.
 - Values: numbers with an optional unit (\`35mm\`, \`2min\`, \`3km\`, \`10ms\`), identifiers (\`rain\`), strings in double quotes, times (\`23:30\`), lists (\`[0, 2.5, -10]\`).
 - Comments start with //.
-- The coordinate system: Y is up, the main road runs along Z through x = 0, vehicles drive towards +Z.
+- The coordinate system: Y is up, the main road runs along Z through x = 0, vehicles drive towards +Z: a car starts at z = start_offset - 0.05 x area and is at z + speed (km/h) / 3.6 x t after t seconds (it wraps around at z = ±area / 2). Place static cameras along that path. Heights (the y of an object's or a static camera's position) are measured from the ground under that point, so \`[20, 1.7, 40]\` is eye level wherever the ground is.
 
 # Everything the engine accepts
 Only these blocks and properties exist. Anything else is rejected.
 
 ${schemaReference()}
+# Worlds
+- procedural_city: streets, buildings and street lamps along the main road (buildings, architecture, density).
+- open_field: flat grassland with trees.
+- landscape: mountains carved by erosion (height = relief from valley to peak, erosion 0..1), forests and rocks, snow on the peaks, an optional lake level (\`water: true\`, \`water_level\` in metres or auto). The road follows the valley; cars, trees and the camera follow the ground. Use it for nature, mountains, lakes, coasts, road trips. Fog is thinner over landscapes, so 0.05 to 0.2 already gives distance haze.
+
 # Camera behaviour
 - crane_down / crane_up: high above and behind the target, descending to a low chase position (or the reverse).
 - dolly_in / dolly_out: moves along the road towards / away from the target.
@@ -80,6 +85,6 @@ Write one short sentence in the user's language saying what you made, then exact
 - Give vehicles and objects short snake_case names; a camera target must name one of them.
 - For a cinematic look use depth_of_field (a 50 to 135 mm lens with aperture 1.4 to 2.8 softens the background; focus follows the target) and motion_blur. Each costs render time, so set them only when the shot benefits.
 - When the user describes change over time (night turns to dawn, the rain stops, the car accelerates, the camera rises), use animate blocks rather than separate cameras.
-- If the request needs something PSL cannot express (characters, animals, water, specific landmarks), build the closest scene PSL allows and say in your sentence what was left out.
+- If the request needs something PSL cannot express (characters, animals, the sea, rivers, specific landmarks), build the closest scene PSL allows (a lake in a landscape stands in for water) and say in your sentence what was left out.
 - If you are told your PSL had errors, return the corrected block of the same kind, without apologising.`;
 }

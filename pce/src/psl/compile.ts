@@ -12,13 +12,21 @@ export type Style = (typeof STYLES)[number];
 export const MOVEMENTS = ['static', 'crane_down', 'crane_up', 'dolly_in', 'dolly_out', 'orbit', 'follow', 'flyover'] as const;
 
 export interface WorldDesc {
-  type: 'procedural_city' | 'open_field';
+  type: 'procedural_city' | 'open_field' | 'landscape';
   area: number;
   buildings: number;
   architecture: 'modern' | 'classic' | 'mixed';
   density: number;
   trees: number;
   road_width: number;
+  /** Landscape: relief from the lowest valley to the highest peak (m). */
+  height: number;
+  /** Landscape: how much rain has carved the mountains, 0..1. */
+  erosion: number;
+  /** Landscape: lakes in the valleys. */
+  water: boolean;
+  /** Landscape: water surface height (m); -1 = auto (floods the lowest valleys). */
+  water_level: number;
 }
 export interface EnvironmentDesc {
   /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
@@ -50,7 +58,7 @@ export interface ObjectDesc {
   /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
   anim?: Animations;
   name: string;
-  shape: 'box' | 'sphere' | 'cylinder';
+  shape: 'box' | 'sphere' | 'cylinder' | 'cone' | 'rock';
   position: Vec3;
   size: Vec3;
   rotation: number;
@@ -104,7 +112,7 @@ export interface SceneDesc {
 // ---- schema -------------------------------------------------------------------------------
 
 type Spec =
-  | { t: 'num'; min: number; max: number; def: number; int?: boolean; units?: Record<string, number>; planned?: boolean }
+  | { t: 'num'; min: number; max: number; def: number; int?: boolean; units?: Record<string, number>; planned?: boolean; auto?: string }
   | { t: 'enum'; values: readonly string[]; def: string }
   | { t: 'bool'; def: boolean; planned?: boolean }
   | { t: 'time'; def: number }
@@ -137,13 +145,17 @@ export const SCHEMA: Record<string, BlockSpec> = {
   world: {
     named: false,
     props: {
-      type: { t: 'enum', values: ['procedural_city', 'open_field'], def: 'procedural_city' },
+      type: { t: 'enum', values: ['procedural_city', 'open_field', 'landscape'], def: 'procedural_city' },
       area: { t: 'num', min: 100, max: 20000, def: 1000, units: METRES },
       buildings: { t: 'num', min: 0, max: 20000, def: 300, int: true },
       architecture: { t: 'enum', values: ['modern', 'classic', 'mixed'], def: 'modern' },
       density: { t: 'num', min: 0, max: 1, def: 0.7 },
       trees: { t: 'num', min: 0, max: 1, def: 0.3 },
       road_width: { t: 'num', min: 6, max: 40, def: 14, units: METRES },
+      height: { t: 'num', min: 0, max: 4000, def: 400, units: METRES },
+      erosion: { t: 'num', min: 0, max: 1, def: 0.5 },
+      water: { t: 'bool', def: false },
+      water_level: { t: 'num', min: -1, max: 4000, def: -1, units: METRES, auto: 'auto (floods the lowest valleys)' },
     },
   },
   environment: {
@@ -176,7 +188,7 @@ export const SCHEMA: Record<string, BlockSpec> = {
   object: {
     named: true,
     props: {
-      shape: { t: 'enum', values: ['box', 'sphere', 'cylinder'], def: 'box' },
+      shape: { t: 'enum', values: ['box', 'sphere', 'cylinder', 'cone', 'rock'], def: 'box' },
       position: { t: 'vec3', def: [0, 0, 0] },
       size: { t: 'vec3', def: [1, 1, 1] },
       rotation: { t: 'num', min: -360, max: 360, def: 0, units: { deg: 1 } },
@@ -192,12 +204,12 @@ export const SCHEMA: Record<string, BlockSpec> = {
       movement: { t: 'enum', values: MOVEMENTS, def: 'orbit' },
       target: { t: 'ref', def: null },
       start: { t: 'num', min: 0, max: 3600, def: 0, units: SECONDS },
-      end: { t: 'num', min: 0, max: 3600, def: -1, units: SECONDS },
+      end: { t: 'num', min: 0, max: 3600, def: -1, units: SECONDS, auto: 'the end of the film' },
       distance: { t: 'num', min: 0.1, max: 10, def: 1 },
       position: { t: 'vec3', def: null },
       depth_of_field: { t: 'bool', def: false },
       aperture: { t: 'num', min: 0.7, max: 32, def: 2.8 },
-      focus: { t: 'num', min: -1, max: 10000, def: -1, units: METRES },
+      focus: { t: 'num', min: -1, max: 10000, def: -1, units: METRES, auto: 'auto (focus on the target)' },
       motion_blur: { t: 'bool', def: false },
       shutter: { t: 'num', min: 1, max: 360, def: 180, units: { deg: 1 } },
     },
@@ -278,6 +290,16 @@ export function compileBlocks(blocks: Block[], diags: Diagnostic[] = []): SceneD
   kids('object').forEach((b, i) => attach(scene.objects[i], b));
   kids('camera').forEach((b, i) => attach(scene.cameras[i], b));
   for (const w of kids('world')) for (const c of w.children) err(`unknown block '${c.kind}' in world (the world cannot be animated)`, c);
+
+  // Properties that only shape one kind of world: say so instead of silently ignoring them.
+  const wb = kids('world')[0];
+  if (wb) {
+    const only: Record<string, WorldDesc['type']> = { height: 'landscape', erosion: 'landscape', water: 'landscape', water_level: 'landscape', buildings: 'procedural_city', architecture: 'procedural_city', density: 'procedural_city' };
+    for (const p of wb.props) {
+      const need = only[p.key];
+      if (need && scene.world.type !== need) diags.push({ severity: 'warning', message: `'${p.key}' only applies to type: ${need} (ignored for ${scene.world.type})`, line: p.line, col: p.col });
+    }
+  }
 
   const names = new Set<string>();
   for (const b of [...kids('vehicle'), ...kids('object')]) {

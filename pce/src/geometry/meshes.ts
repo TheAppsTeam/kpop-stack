@@ -2,8 +2,13 @@
 // Nothing is loaded from disk: every mesh is computed on demand and cached per (kind, lod).
 // Vertex layout: position.xyz, normal.xyz (interleaved float32). All shapes fit a unit cube
 // centred on the origin, so the instance scale is the object's size in metres.
+// Rocks are signed distance fields meshed by Surface Nets: the grid resolution is the LOD.
 
-export type MeshKind = 'box' | 'sphere' | 'cylinder' | 'wheel';
+import { rockSDF, surfaceNets } from './sdf.ts';
+
+export const ROCK_VARIANTS = 4;
+export type RockKind = 'rock0' | 'rock1' | 'rock2' | 'rock3';
+export type MeshKind = 'box' | 'sphere' | 'cylinder' | 'wheel' | 'cone' | RockKind;
 
 export interface MeshData {
   key: string;
@@ -12,8 +17,9 @@ export interface MeshData {
   triangles: number;
 }
 
-export const MAX_LOD: Record<MeshKind, number> = { box: 0, sphere: 5, cylinder: 5, wheel: 5 };
+export const MAX_LOD: Record<MeshKind, number> = { box: 0, sphere: 5, cylinder: 5, wheel: 5, cone: 5, rock0: 3, rock1: 3, rock2: 3, rock3: 3 };
 const CYL_SEGMENTS = [6, 10, 16, 24, 32, 48];
+const ROCK_GRID = [5, 8, 12, 18];
 
 const cache = new Map<string, MeshData>();
 
@@ -22,9 +28,16 @@ export function getMesh(kind: MeshKind, lod: number): MeshData {
   const key = `${kind}:${level}`;
   let m = cache.get(key);
   if (!m) {
+    if (kind.startsWith('rock')) {
+      const r = surfaceNets(rockSDF(+kind.slice(4)), ROCK_GRID[level]);
+      m = { key, vertices: r.vertices, indices: r.indices, triangles: r.indices.length / 3 };
+      cache.set(key, m);
+      return m;
+    }
     const [v, i] =
       kind === 'box' ? box()
       : kind === 'sphere' ? icosphere(level)
+      : kind === 'cone' ? cone(CYL_SEGMENTS[level])
       : cylinder(CYL_SEGMENTS[level], kind === 'wheel' ? 'x' : 'y');
     m = { key, vertices: new Float32Array(v), indices: new Uint32Array(i), triangles: i.length / 3 };
     cache.set(key, m);
@@ -111,6 +124,29 @@ function cylinder(seg: number, axis: 'x' | 'y'): [number[], number[]] {
     }
     for (let i = 0; i < seg; i++) idx.push(centre, centre + 1 + i, centre + 2 + i);
   }
+  return [v, idx];
+}
+
+/** Cone along Y: radius 0.5 at y = -0.5, apex at y = 0.5 (one apex vertex per side for sharp shading). */
+function cone(seg: number): [number[], number[]] {
+  const v: number[] = [];
+  const idx: number[] = [];
+  const k = 1 / Math.hypot(1, 0.5);
+  for (let i = 0; i < seg; i++) {
+    const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2, am = (a0 + a1) / 2;
+    const base = v.length / 6;
+    v.push(Math.cos(a0) * 0.5, -0.5, Math.sin(a0) * 0.5, Math.cos(a0) * k, 0.5 * k, Math.sin(a0) * k);
+    v.push(Math.cos(a1) * 0.5, -0.5, Math.sin(a1) * 0.5, Math.cos(a1) * k, 0.5 * k, Math.sin(a1) * k);
+    v.push(0, 0.5, 0, Math.cos(am) * k, 0.5 * k, Math.sin(am) * k);
+    idx.push(base, base + 2, base + 1);
+  }
+  const centre = v.length / 6;
+  v.push(0, -0.5, 0, 0, -1, 0);
+  for (let i = 0; i <= seg; i++) {
+    const a = (i / seg) * Math.PI * 2;
+    v.push(Math.cos(a) * 0.5, -0.5, Math.sin(a) * 0.5, 0, -1, 0);
+  }
+  for (let i = 0; i < seg; i++) idx.push(centre, centre + 1 + i, centre + 2 + i);
   return [v, idx];
 }
 

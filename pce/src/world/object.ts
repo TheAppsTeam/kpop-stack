@@ -25,6 +25,10 @@ export interface Obj {
   m: number;    // material id (MAT)
   rad: number;  // bounding radius for culling and LOD
   light?: LightDesc;
+  /** Streamed vegetation: not drawn beyond this distance (small parts such as trunks). */
+  far?: number;
+  /** Streamed vegetation: thinning rank in [0, 1); far away only low ranks are drawn. */
+  rank?: number;
 }
 
 export function obj(mesh: MeshKind, p: Vec3, s: Vec3, c: Vec3, m: number = MAT.matte, e = 0, r = 0): Obj {

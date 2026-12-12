@@ -1,0 +1,26 @@
+scene("Mountain Lake") {
+    seed: 7
+    duration: 24s
+    style: cinematic
+    world { type: landscape area: 4000 height: 650m erosion: 0.6 trees: 0.8 water: true }
+    environment {
+        time: 17:20
+        weather: clear
+        fog: 0.1
+        wind: 0.3
+        animate("time") { 0s: 17:20  100%: 18:00 }
+    }
+    vehicle("car") {
+        generator: sedan
+        color: red
+        material: metallic
+        speed: 70
+        start_offset: -500m
+    }
+    camera {
+        lens: 28mm
+        movement: static
+        target: car
+        animate("position") { 0s: [7, 2.5, -560]  7s: [7, 2.8, -560]  14s: [-15, 25, -520]  24s: [-50, 80, -340] ease_in_out }
+    }
+}

@@ -31,6 +31,21 @@ export function perspective(fovy: number, aspect: number, near: number, far: num
   return m;
 }
 
+/**
+ * Reversed-Z perspective with an infinite far plane: depth is 1 at the near plane and falls
+ * towards 0 at infinity. With a float depth buffer this keeps centimetre precision kilometres
+ * away (shorelines and distant mountains don't flicker). Depth test: greater.
+ */
+export function perspectiveRZ(fovy: number, aspect: number, near: number): Float32Array {
+  const f = 1 / Math.tan(fovy / 2);
+  const m = new Float32Array(16);
+  m[0] = f / aspect;
+  m[5] = f;
+  m[11] = -1;
+  m[14] = near;
+  return m;
+}
+
 export function lookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0]): Float32Array {
   const z = norm(sub(eye, target));
   let x = cross(up, z);

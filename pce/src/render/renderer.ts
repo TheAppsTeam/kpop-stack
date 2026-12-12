@@ -1,21 +1,24 @@
 // Native WebGPU renderer: no third-party engine between the scene and the GPU.
 //
 // Frame graph:
-//   shadow cascades (depth) ─┐
-//   scene: sky, instanced meshes, precipitation ─► HDR (MSAA, resolved)
+//   shadow cascades (depth): instanced meshes (the terrain shadows itself by heightfield march) ─┐
+//   scene: sky, terrain patches, instanced meshes, water, precipitation ─► HDR (MSAA, resolved)
 //                        └─► G-buffer (distance, reflectivity, normal)
 //   post (each optional): reflections ─► depth of field ─► camera motion blur
 //   bloom: downsample chain ─► upsample chain
 //   composite: HDR + bloom ─► exposure ─► style tone curve ─► screen or texture
 //   (export: N sub-frames inside the shutter are averaged by the composite's blend)
-import { add, frustumPlanes, invert, lookAt, multiply, norm, ortho, perspective, scale, sub, type Vec3 } from '../core/math.ts';
+import { add, frustumPlanes, invert, lookAt, multiply, norm, ortho, perspectiveRZ, scale, sub, type Vec3 } from '../core/math.ts';
 import { getMesh, selectLod, type MeshKind } from '../geometry/meshes.ts';
 import { STYLES, type Style } from '../psl/compile.ts';
 import type { CameraState, FrameState } from '../timeline/evaluate.ts';
+import type { World } from '../world/generate.ts';
 import { MAT, type Obj } from '../world/object.ts';
+import type { Chunk } from '../world/stream.ts';
+import { patchMesh, selectPatches, type Terrain } from '../world/terrain.ts';
 import { lensParams } from './lens.ts';
 import { FLOATS_PER_LIGHT, packLights } from './lights.ts';
-import { BLOOM, CASCADES, COMPOSITE, MAX_LIGHTS, MESH, POST, PRECIP, SHADOW, SKY } from './shaders.ts';
+import { BLOOM, CASCADES, COMPOSITE, MAX_LIGHTS, MESH, POST, PRECIP, SHADOW, SKY, WATER } from './shaders.ts';
 
 export type LodMode = 'adaptive' | 'low' | 'medium' | 'high' | number;
 
@@ -26,6 +29,8 @@ export interface RenderOptions {
   shutterFrom?: CameraState;
   /** Export motion blur: this is sub-frame `index` of `count`, averaged into the output. */
   accumulate?: { index: number; count: number };
+  /** Streamed chunks to draw this frame (see streamChunks). */
+  chunks?: Chunk[];
 }
 
 export interface RenderStats {
@@ -33,12 +38,22 @@ export interface RenderStats {
   lights: number; shadowCasters: number;
   /** Post passes run this frame, e.g. ['reflect', 'dof']. */
   post: string[];
+  /** Terrain patches drawn (quadtree leaves) and streamed chunks in view. */
+  terrainPatches: number;
+  chunks: number;
 }
 
 const FLOATS_PER_INSTANCE = 12;
-const UNIFORM_FLOATS = 124;
+const UNIFORM_FLOATS = 140;
 const SAMPLES = 4;
 const HDR: GPUTextureFormat = 'rgba16float';
+/** Reversed-Z float depth: precise from the near plane to the horizon. */
+const DEPTH: GPUTextureFormat = 'depth32float';
+const NEAR = 0.3;
+/** Beyond this distance streamed vegetation thins out (low ranks only). */
+const THIN_FROM = 260;
+/** Terrain detail: a patch splits while it is closer than size x factor. */
+const TERRAIN_DETAIL = { low: 1.6, medium: 2.2, high: 3.0 } as const;
 const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
 /** Cascade 0 covers the first metres in front of the camera in detail, cascade 1 the rest. */
 const CASCADE_SPLIT = 40;
@@ -75,6 +90,14 @@ export class Renderer {
   private meshPipe: GPURenderPipeline;
   private precipPipe: GPURenderPipeline;
   private shadowPipe: GPURenderPipeline;
+  private terrainPipe: GPURenderPipeline;
+  private waterPipe: GPURenderPipeline;
+  private patch: GpuMesh;
+  private patchBuf: GPUBuffer | null = null;
+  private patchCap = 0;
+  private terrainOf: Terrain | null | undefined = undefined;
+  private heightTex: GPUTexture | null = null;
+  private roadTex: GPUTexture | null = null;
   private downPipe: GPURenderPipeline;
   private upPipe: GPURenderPipeline;
   private compPipe: GPURenderPipeline;
@@ -116,10 +139,15 @@ export class Renderer {
 
   /** Release everything this renderer owns, its GPU device included. */
   destroy() {
-    for (const t of [this.msaa, this.depth, this.hdr, this.post, this.gbufMsaa, this.gbuf, this.bloom, this.offscreen, this.shadowTex]) t?.destroy();
+    for (const t of [this.msaa, this.depth, this.hdr, this.post, this.gbufMsaa, this.gbuf, this.bloom, this.offscreen, this.shadowTex, this.heightTex, this.roadTex]) t?.destroy();
     this.msaa = this.depth = this.hdr = this.post = this.gbufMsaa = this.gbuf = this.bloom = this.offscreen = this.shadowTex = null;
+    this.heightTex = this.roadTex = null;
     this.instBuf?.destroy();
     this.instBuf = null;
+    this.patchBuf?.destroy();
+    this.patchBuf = null;
+    this.patch.vbuf.destroy();
+    this.patch.ibuf.destroy();
     this.instData = new Float32Array(0);
     for (const m of this.meshes.values()) { m.vbuf.destroy(); m.ibuf.destroy(); }
     this.meshes.clear();
@@ -145,6 +173,8 @@ export class Renderer {
       { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
       { binding: 2, visibility: F, sampler: { type: 'comparison' } },
       { binding: 3, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: V | F, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 5, visibility: V | F, texture: { sampleType: 'unfilterable-float' } },
     ] });
     const shadowLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: V, buffer: {} }] });
     this.bloomLayout = device.createBindGroupLayout({ entries: [
@@ -184,7 +214,7 @@ export class Renderer {
       layout: scenePL, multisample: ms,
       vertex: { module: sky, entryPoint: 'vs' },
       fragment: { module: sky, entryPoint: 'fs', targets: [{ format: HDR }, { format: HDR }] },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+      depthStencil: { format: DEPTH, depthWriteEnabled: false, depthCompare: 'always' },
     });
     const mesh = module(MESH);
     this.meshPipe = device.createRenderPipeline({
@@ -192,8 +222,38 @@ export class Renderer {
       vertex: { module: mesh, entryPoint: 'vs', buffers: instanceBuffers },
       fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: HDR }, { format: HDR }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' },
     });
+    const patchBuffers: GPUVertexBufferLayout[] = [
+      { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] },
+      { arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 1, offset: 0, format: 'float32x4' }] },
+    ];
+    this.terrainPipe = device.createRenderPipeline({
+      layout: scenePL, multisample: ms,
+      vertex: { module: mesh, entryPoint: 'terrainVs', buffers: patchBuffers },
+      fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: HDR }, { format: HDR }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' },
+    });
+    const water = module(WATER);
+    this.waterPipe = device.createRenderPipeline({
+      layout: scenePL, multisample: ms,
+      vertex: { module: water, entryPoint: 'vs' },
+      fragment: { module: water, entryPoint: 'fs', targets: [{
+        format: HDR,
+        blend: {
+          color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+          alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+        },
+      }, { format: HDR }] },
+      depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' },
+    });
+    const pm = patchMesh();
+    const pv = device.createBuffer({ size: pm.vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(pv, 0, pm.vertices);
+    const pi = device.createBuffer({ size: pm.indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(pi, 0, pm.indices);
+    this.patch = { vbuf: pv, ibuf: pi, count: pm.indices.length, triangles: pm.indices.length / 3 };
     const precip = module(PRECIP);
     this.precipPipe = device.createRenderPipeline({
       layout: scenePL, multisample: ms,
@@ -206,7 +266,7 @@ export class Renderer {
         },
       }, { format: HDR, writeMask: 0 }] },
       primitive: { topology: 'line-list' },
-      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+      depthStencil: { format: DEPTH, depthWriteEnabled: false, depthCompare: 'greater' },
     });
     const shadow = module(SHADOW);
     this.shadowPipe = device.createRenderPipeline({
@@ -281,12 +341,36 @@ export class Renderer {
     });
     this.shadowViews = Array.from({ length: CASCADES }, (_, c) =>
       this.shadowTex!.createView({ dimension: '2d', baseArrayLayer: c, arrayLayerCount: 1 }));
+    this.bindScene();
+  }
+
+  /** The scene bind group: uniforms, shadow map, lights and the terrain textures. */
+  private bindScene() {
+    if (!this.shadowTex || !this.heightTex || !this.roadTex) return;
     this.sceneBind = this.device.createBindGroup({ layout: this.sceneLayout, entries: [
       { binding: 0, resource: { buffer: this.uniform } },
       { binding: 1, resource: this.shadowTex.createView({ dimension: '2d-array' }) },
       { binding: 2, resource: this.compare },
       { binding: 3, resource: { buffer: this.lightBuf } },
+      { binding: 4, resource: this.heightTex.createView() },
+      { binding: 5, resource: this.roadTex.createView() },
     ] });
+  }
+
+  /** Upload a world's terrain (heights and road profile) when it changes; 1x1 dummies without. */
+  private useTerrain(t: Terrain | null) {
+    if (this.terrainOf === t && this.heightTex) return;
+    this.terrainOf = t;
+    this.heightTex?.destroy();
+    this.roadTex?.destroy();
+    const tex = (w: number, h: number, data: Float32Array) => {
+      const texture = this.device.createTexture({ size: { width: w, height: h }, format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.device.queue.writeTexture({ texture }, data as Float32Array<ArrayBuffer>, { bytesPerRow: w * 4 }, { width: w, height: h });
+      return texture;
+    };
+    this.heightTex = t ? tex(t.n, t.n, t.grid) : tex(1, 1, new Float32Array(1));
+    this.roadTex = t ? tex(t.road.length, 1, t.road) : tex(1, 1, new Float32Array(1));
+    this.bindScene();
   }
 
   private targets(w: number, h: number) {
@@ -295,7 +379,7 @@ export class Renderer {
     const size = { width: w, height: h };
     const RA = GPUTextureUsage.RENDER_ATTACHMENT, TB = GPUTextureUsage.TEXTURE_BINDING;
     this.msaa = this.device.createTexture({ size, sampleCount: SAMPLES, format: HDR, usage: RA });
-    this.depth = this.device.createTexture({ size, sampleCount: SAMPLES, format: 'depth24plus', usage: RA });
+    this.depth = this.device.createTexture({ size, sampleCount: SAMPLES, format: DEPTH, usage: RA });
     this.hdr = this.device.createTexture({ size, format: HDR, usage: RA | TB });
     this.post = this.device.createTexture({ size, format: HDR, usage: RA | TB });
     this.gbufMsaa = this.device.createTexture({ size, sampleCount: SAMPLES, format: HDR, usage: RA });
@@ -331,7 +415,8 @@ export class Renderer {
     else if (ms < 14) this.adaptiveBias = Math.min(1, this.adaptiveBias + 0.01);
   }
 
-  render(frame: FrameState, statics: Obj[], style: Style, lodMode: LodMode, opts: RenderOptions = {}): RenderStats {
+  render(frame: FrameState, world: World, style: Style, lodMode: LodMode, opts: RenderOptions = {}): RenderStats {
+    const statics = world.statics, terrain = world.terrain, chunks = opts.chunks ?? [];
     const size = opts.size;
     let w: number, h: number;
     if (this.canvas) {
@@ -344,23 +429,44 @@ export class Renderer {
       h = size?.height ?? 720;
     }
     this.targets(w, h);
+    this.useTerrain(terrain);
     this.shadowMap(lodMode === 'low' ? 1024 : 2048);
 
     const { camera, env } = frame;
     const aspect = w / h;
-    const viewProj = multiply(perspective(camera.fov, aspect, 0.3, 8000), lookAt(camera.eye, camera.target));
+    const viewProj = multiply(perspectiveRZ(camera.fov, aspect, NEAR), lookAt(camera.eye, camera.target));
     const eye: Vec3 = camera.eye;
     const fogCull = env.fogDensity > 0 ? 2.6 / env.fogDensity : Infinity;
     const bias = typeof lodMode === 'number' ? 0 : lodMode === 'low' ? -1 : lodMode === 'high' ? 1 : lodMode === 'medium' ? 0 : this.adaptiveBias;
     const pxPerUnit = h / (2 * Math.tan(camera.fov / 2));
-    const all = (fn: (o: Obj) => void) => { for (const o of statics) fn(o); for (const o of frame.dynamic) fn(o); };
+    const planes = frustumPlanes(viewProj);
+    // Every object: the static ones, streamed chunks (culled as a whole first), the moving ones.
+    let chunksInView = 0;
+    const all = (pl: Float32Array[], maxD: number, fn: (o: Obj) => void) => {
+      for (const o of statics) fn(o);
+      for (const c of chunks) {
+        if (!c.objs.length || !boxVisible(pl, c.min, c.max)) continue;
+        const dx = Math.max(c.min[0] - eye[0], 0, eye[0] - c.max[0]), dz = Math.max(c.min[2] - eye[2], 0, eye[2] - c.max[2]);
+        if (Math.hypot(dx, dz) > maxD) continue;
+        if (pl === planes) chunksInView++;
+        for (const o of c.objs) fn(o);
+      }
+      for (const o of frame.dynamic) fn(o);
+    };
+    // Streamed vegetation: small parts vanish beyond their range, the rest thins with distance.
+    const thinned = (o: Obj, d: number) =>
+      (o.far !== undefined && d > o.far) || (o.rank !== undefined && d > THIN_FROM && o.rank > (THIN_FROM / d) ** 1.3);
 
     // ---- visible instances, bucketed by (mesh, lod) --------------------------------------
     let culled = 0;
-    const visible = this.bucket(frustumPlanes(viewProj), (o, d) => {
-      if (d - o.rad > fogCull) return -1;
+    const visible = this.bucket(planes, (o, d) => {
+      if (d - o.rad > fogCull || thinned(o, d)) return -1;
       return typeof lodMode === 'number' ? lodMode : selectLod(o.mesh, o.rad, d, pxPerUnit, bias);
-    }, eye, all, () => culled++);
+    }, eye, (fn) => all(planes, fogCull, fn), () => culled++);
+
+    // ---- terrain patches -------------------------------------------------------------------
+    const detailFactor = (typeof lodMode === 'number' ? TERRAIN_DETAIL.medium : lodMode === 'adaptive' ? TERRAIN_DETAIL.medium + bias * 0.4 : TERRAIN_DETAIL[lodMode]);
+    const mainPatches = terrain ? selectPatches(terrain, eye, planes, Math.max(1.2, detailFactor), fogCull * 1.05) : new Float32Array(0);
 
     // ---- shadow cascades ------------------------------------------------------------------
     const shadowFar = Math.min(SHADOW_FAR, fogCull);
@@ -378,10 +484,11 @@ export class Renderer {
         const centre = add(eye, scale(fwd, (near + far) / 2));
         const radius = Math.ceil(Math.hypot((far - near) / 2, far * tanX, far * tanY));
         const vp = this.cascadeMatrix(centre, radius, env.sunDir, res);
-        const buckets = this.bucket(frustumPlanes(vp), (o, d) => {
-          if (o.m === MAT.ground) return -1;
+        const cp = frustumPlanes(vp);
+        const buckets = this.bucket(cp, (o, d) => {
+          if (o.m === MAT.ground || thinned(o, d)) return -1;
           return selectLod(o.mesh, o.rad, d, pxPerUnit, bias - 1);
-        }, eye, all, () => {});
+        }, eye, (fn) => all(cp, shadowFar + radius, fn), () => {});
         for (const b of buckets.values()) shadowCasters += b.length;
         cascades.push({ vp, texel: (2 * radius) / res, buckets });
       }
@@ -419,6 +526,16 @@ export class Renderer {
     const shadowDraws = cascades.map((c) => pack(c.buckets, false));
     if (n) this.device.queue.writeBuffer(this.instBuf!, 0, this.instData, 0, n * FLOATS_PER_INSTANCE);
 
+    // Terrain patch instances.
+    const patchCount = mainPatches.length / 4;
+    if (patchCount > this.patchCap) {
+      this.patchCap = Math.max(256, patchCount * 2);
+      this.patchBuf?.destroy();
+      this.patchBuf = this.device.createBuffer({ size: this.patchCap * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    }
+    if (patchCount) this.device.queue.writeBuffer(this.patchBuf!, 0, mainPatches as Float32Array<ArrayBuffer>);
+    triangles += patchCount * this.patch.triangles;
+
     // ---- lights ---------------------------------------------------------------------------
     const lightCount = this.uploadLights(frame, statics, viewProj, eye);
 
@@ -443,11 +560,17 @@ export class Renderer {
     const lens = lensParams(camera, h);
     const shutterFrom = camera.motionBlur ? opts.shutterFrom : undefined;
     const shutterVP = shutterFrom
-      ? multiply(perspective(shutterFrom.fov, aspect, 0.3, 8000), lookAt(shutterFrom.eye, shutterFrom.target))
+      ? multiply(perspectiveRZ(shutterFrom.fov, aspect, NEAR), lookAt(shutterFrom.eye, shutterFrom.target))
       : viewProj;
     u.set(shutterVP, 100);
     u.set([lens.focus, lens.scale, lens.max, 0], 116);
-    u.set([1, 0, 0, 0], 120);
+    u.set([1, env.wind, 0, 0], 120);
+    if (terrain) {
+      u.set([terrain.origin, terrain.origin, terrain.cell, terrain.n], 124);
+      u.set([1, terrain.detailAmp, terrain.roadHalf, terrain.roadSpacing], 128);
+      u.set([terrain.water ?? -1e6, terrain.maxH - terrain.minH, terrain.road.length, terrain.noiseSeed], 132);
+      u.set([terrain.minH, terrain.maxH, terrain.asphaltHalf, env.snow], 136);
+    }
     this.device.queue.writeBuffer(this.uniform, 0, u);
 
     // ---- encode -------------------------------------------------------------------------
@@ -480,13 +603,25 @@ export class Renderer {
         view: this.gbufMsaa!.createView(), resolveTarget: this.gbuf!.createView(),
         loadOp: 'clear', storeOp: 'discard', clearValue: { r: 60000, g: 0, b: 0, a: 1 },
       }],
-      depthStencilAttachment: { view: this.depth!.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 1 },
+      depthStencilAttachment: { view: this.depth!.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 },
     });
     scene.setBindGroup(0, this.sceneBind!);
     scene.setPipeline(this.skyPipe);
     scene.draw(3);
+    if (patchCount) {
+      scene.setPipeline(this.terrainPipe);
+      scene.setVertexBuffer(0, this.patch.vbuf);
+      scene.setVertexBuffer(1, this.patchBuf!);
+      scene.setIndexBuffer(this.patch.ibuf, 'uint32');
+      scene.drawIndexed(this.patch.count, patchCount);
+    }
     scene.setPipeline(this.meshPipe);
     drawAll(scene, mainDraws);
+    const water = terrain?.water !== null && terrain?.water !== undefined;
+    if (water) {
+      scene.setPipeline(this.waterPipe);
+      scene.draw(6);
+    }
     const drops = Math.round(env.precip * (env.precipSpeed < 5 ? 12000 : 30000));
     if (drops) {
       scene.setPipeline(this.precipPipe);
@@ -532,10 +667,12 @@ export class Renderer {
     this.device.queue.submit([enc.finish()]);
 
     const passes = shadowDraws.length + 1 + levels * 2 + postPasses.length;
+    const patchDraws = patchCount ? 1 : 0;
     return {
       triangles, instances: n, culled, lodBias: bias, lights: lightCount, shadowCasters,
-      drawCalls: mainDraws.length + shadowDraws.reduce((s, d) => s + d.length, 0) + 1 + (drops ? 1 : 0) + passes - 1,
+      drawCalls: mainDraws.length + shadowDraws.reduce((s, d) => s + d.length, 0) + 1 + (drops ? 1 : 0) + patchDraws + (water ? 1 : 0) + passes - 1,
       post: postPasses.map(([name]) => name),
+      terrainPatches: mainPatches.length / 4, chunks: chunksInView,
     };
   }
 
@@ -601,4 +738,13 @@ export class Renderer {
     buf.destroy();
     return { width, height, data };
   }
+}
+
+/** Is an axis-aligned box at least partly inside all planes? */
+function boxVisible(planes: Float32Array[], min: Vec3, max: Vec3): boolean {
+  for (const p of planes) {
+    const x = p[0] > 0 ? max[0] : min[0], y = p[1] > 0 ? max[1] : min[1], z = p[2] > 0 ? max[2] : min[2];
+    if (p[0] * x + p[1] * y + p[2] * z + p[3] < 0) return false;
+  }
+  return true;
 }

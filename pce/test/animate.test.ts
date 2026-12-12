@@ -105,7 +105,7 @@ test('animated objects are posed per frame, not baked into the world', () => {
   const s = ok(`scene("o") { duration: 10s world { buildings: 0 trees: 0 }
     object("orb") { shape: sphere position: [0, 2, 0] emissive: 5 animate("position") { 0s: [0, 2, 0]  10s: [0, 12, 0] linear } }
     object("box") { } }`);
-  const world = buildWorld(s);
+  const world = buildWorld(s).statics;
   assert.equal(world.filter((o) => o.mesh === 'sphere' && o.e === 5).length, 0);
   const at5 = evaluate(s, 5).dynamic.find((o) => o.mesh === 'sphere');
   assert.ok(at5);

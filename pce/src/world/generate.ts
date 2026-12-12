@@ -1,28 +1,70 @@
 // World generators: a few numbers in PSL become thousands of objects, deterministically.
 import { stream } from '../core/rng.ts';
 import type { Vec3 } from '../core/math.ts';
-import type { SceneDesc } from '../psl/compile.ts';
+import type { MeshKind } from '../geometry/meshes.ts';
+import type { ObjectDesc, SceneDesc } from '../psl/compile.ts';
+import type { LodMode } from '../render/renderer.ts';
+import type { FrameState } from '../timeline/evaluate.ts';
 import { MAT, obj, type Obj } from './object.ts';
+import { ChunkStreamer, type StreamResult } from './stream.ts';
+import { terrainFor, type Terrain } from './terrain.ts';
+import { CHUNK, VEGETATION_RANGE, vegetation } from './vegetation.ts';
+
+/**
+ * A generated world: objects built once (city blocks, street furniture, the scene's objects),
+ * the terrain of landscapes, and the streamer that fills open worlds with vegetation around
+ * the camera.
+ */
+export interface World {
+  statics: Obj[];
+  terrain: Terrain | null;
+  stream: ChunkStreamer | null;
+}
 
 const MODERN: Vec3[] = [[0.16, 0.18, 0.21], [0.3, 0.32, 0.35], [0.1, 0.14, 0.2], [0.42, 0.43, 0.45], [0.22, 0.26, 0.3]];
 const CLASSIC: Vec3[] = [[0.42, 0.2, 0.13], [0.6, 0.52, 0.4], [0.5, 0.44, 0.36], [0.35, 0.18, 0.12], [0.55, 0.5, 0.45]];
 
-export function buildWorld(scene: SceneDesc): Obj[] {
+export function buildWorld(scene: SceneDesc): World {
   const w = scene.world;
   const out: Obj[] = [];
   const half = w.area / 2;
   const city = w.type === 'procedural_city';
-  out.push(obj('box', [0, -0.5, 0], [w.area * 1.6, 1, w.area * 1.6], city ? [0.05, 0.05, 0.055] : [0.12, 0.2, 0.07], MAT.ground));
-
+  const terrain = terrainFor(scene.seed, w);
+  if (!terrain) out.push(obj('box', [0, -0.5, 0], [w.area * 1.6, 1, w.area * 1.6], city ? [0.05, 0.05, 0.055] : [0.12, 0.2, 0.07], MAT.ground));
   if (city) buildCity(scene, out, half);
-  else scatterTrees(scene, out, half);
 
+  const ground = (x: number, z: number) => (terrain ? terrain.heightAt(x, z) : 0);
   for (const o of scene.objects) {
     if (o.anim) continue; // animated objects are posed per frame by the timeline
-    const m = MAT[o.material];
-    out.push(obj(o.shape, o.position, o.size, o.color, m, o.emissive, (o.rotation * Math.PI) / 180));
+    out.push(sceneObject(o, ground));
   }
-  return out;
+  const streamer = city ? null : new ChunkStreamer(CHUNK, vegetation(scene.seed, w, terrain));
+  return { statics: out, terrain, stream: streamer };
+}
+
+/** The mesh of an object shape. Rocks pick one of the SDF variants from the object's name. */
+export function shapeMesh(o: Pick<ObjectDesc, 'shape' | 'name'>): MeshKind {
+  if (o.shape !== 'rock') return o.shape;
+  let h = 0;
+  for (let i = 0; i < o.name.length; i++) h = (h * 31 + o.name.charCodeAt(i)) >>> 0;
+  return `rock${h % 4}` as MeshKind;
+}
+
+/** An object block as a renderable instance; its y is measured from the ground below it. */
+export function sceneObject(o: ObjectDesc, ground: (x: number, z: number) => number): Obj {
+  const [x, y, z] = o.position;
+  return obj(shapeMesh(o), [x, ground(x, z) + y, z], o.size, o.color, MAT[o.material], o.emissive, (o.rotation * Math.PI) / 180);
+}
+
+/**
+ * Streamed chunks for a frame: everything within the vegetation range (cut by fog), nearest
+ * first. `budget` limits how many new chunks are generated now (Infinity for export).
+ */
+export function streamChunks(world: World, frame: FrameState, lodMode: LodMode, budget: number): StreamResult {
+  if (!world.stream) return { chunks: [], pending: 0, generated: 0 };
+  const range = typeof lodMode === 'number' ? VEGETATION_RANGE.medium : VEGETATION_RANGE[lodMode];
+  const fog = frame.env.fogDensity > 0 ? 2.6 / frame.env.fogDensity : Infinity;
+  return world.stream.around(frame.camera.eye, Math.min(range, fog), budget);
 }
 
 function buildCity(scene: SceneDesc, out: Obj[], half: number) {
@@ -72,12 +114,6 @@ function buildCity(scene: SceneDesc, out: Obj[], half: number) {
   const tr = stream(scene.seed, 'trees');
   for (let z = -half + 4; z < half; z += 14)
     for (const sx of [-1, 1]) if (tr() < w.trees) tree(out, [sx * (rw / 2 + 3), 0, z + (tr() - 0.5) * 4], 0.8 + tr() * 0.5, tr);
-}
-
-function scatterTrees(scene: SceneDesc, out: Obj[], half: number) {
-  const tr = stream(scene.seed, 'trees');
-  const n = Math.min(4000, Math.round(((scene.world.area * scene.world.area) / 1500) * scene.world.trees));
-  for (let i = 0; i < n; i++) tree(out, [(tr() - 0.5) * 2 * half, 0, (tr() - 0.5) * 2 * half], 0.7 + tr() * 0.9, tr);
 }
 
 function tree(out: Obj[], at: Vec3, k: number, rnd: () => number) {

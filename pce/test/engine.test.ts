@@ -32,7 +32,7 @@ test('worlds are deterministic for a seed', () => {
 });
 
 test('changing trees does not reshuffle buildings', () => {
-  const tall = (s: ReturnType<typeof scene>) => buildWorld(s).filter((o) => o.m === 3).map((o) => o.p);
+  const tall = (s: ReturnType<typeof scene>) => buildWorld(s).statics.filter((o) => o.m === 3).map((o) => o.p);
   const a = scene(7);
   const b = scene(7);
   b.world.trees = 0.9;
@@ -41,7 +41,7 @@ test('changing trees does not reshuffle buildings', () => {
 
 test('no building stands on the road', () => {
   const s = scene(3);
-  for (const o of buildWorld(s)) if (o.m === 3) assert.ok(Math.abs(o.p[0]) - o.s[0] / 2 >= s.world.road_width / 2);
+  for (const o of buildWorld(s).statics) if (o.m === 3) assert.ok(Math.abs(o.p[0]) - o.s[0] / 2 >= s.world.road_width / 2);
 });
 
 test('timeline evaluation is a pure function of t', () => {
