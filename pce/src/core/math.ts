@@ -90,3 +90,14 @@ export function frustumPlanes(m: Float32Array): Float32Array[] {
     return new Float32Array([p[0] / l, p[1] / l, p[2] / l, p[3] / l]);
   });
 }
+
+/** Orthographic projection for shadow maps: square [-r, r] window, WebGPU depth range. */
+export function ortho(r: number, near: number, far: number): Float32Array {
+  const m = new Float32Array(16);
+  m[0] = 1 / r;
+  m[5] = 1 / r;
+  m[10] = -1 / (far - near);
+  m[14] = -near / (far - near);
+  m[15] = 1;
+  return m;
+}

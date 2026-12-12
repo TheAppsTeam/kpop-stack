@@ -1,20 +1,36 @@
 // Native WebGPU renderer: no third-party engine between the scene and the GPU.
-// One instanced pipeline for all procedural meshes, a sky pass and a GPU-only precipitation pass.
-import { frustumPlanes, invert, lookAt, multiply, perspective, type Vec3 } from '../core/math.ts';
+//
+// Frame graph:
+//   shadow cascades (depth) ─┐
+//   scene: sky, instanced meshes, precipitation ─► HDR (MSAA, resolved)
+//   bloom: downsample chain ─► upsample chain
+//   composite: HDR + bloom ─► exposure ─► style tone curve ─► screen or texture
+import { add, frustumPlanes, invert, lookAt, multiply, norm, ortho, perspective, scale, sub, type Vec3 } from '../core/math.ts';
 import { getMesh, selectLod, type MeshKind } from '../geometry/meshes.ts';
 import { STYLES, type Style } from '../psl/compile.ts';
 import type { FrameState } from '../timeline/evaluate.ts';
-import type { Obj } from '../world/object.ts';
-import { MESH, PRECIP, SKY } from './shaders.ts';
+import { MAT, type Obj } from '../world/object.ts';
+import { FLOATS_PER_LIGHT, packLights } from './lights.ts';
+import { BLOOM, CASCADES, COMPOSITE, MAX_LIGHTS, MESH, PRECIP, SHADOW, SKY } from './shaders.ts';
 
 export type LodMode = 'adaptive' | 'low' | 'medium' | 'high' | number;
 
-export interface RenderStats { triangles: number; instances: number; drawCalls: number; culled: number; lodBias: number; }
+export interface RenderStats {
+  triangles: number; instances: number; drawCalls: number; culled: number; lodBias: number;
+  lights: number; shadowCasters: number;
+}
 
 const FLOATS_PER_INSTANCE = 12;
+const UNIFORM_FLOATS = 100;
 const SAMPLES = 4;
+const HDR: GPUTextureFormat = 'rgba16float';
+const SHADOW_FORMAT: GPUTextureFormat = 'depth32float';
+/** Cascade 0 covers the first metres in front of the camera in detail, cascade 1 the rest. */
+const CASCADE_SPLIT = 40;
+const SHADOW_FAR = 260;
 
 interface GpuMesh { vbuf: GPUBuffer; ibuf: GPUBuffer; count: number; triangles: number; }
+interface Draw { mesh: GpuMesh; first: number; count: number; }
 
 export class Renderer {
   readonly device: GPUDevice;
@@ -23,18 +39,42 @@ export class Renderer {
   private ctx: GPUCanvasContext | null;
   private format: GPUTextureFormat;
   private canvas: HTMLCanvasElement | null;
-  private offscreen: GPUTexture | null = null;
+
   private uniform: GPUBuffer;
-  private bind: GPUBindGroup;
-  private meshPipe: GPURenderPipeline;
+  private lightBuf: GPUBuffer;
+  private shadowUniforms: GPUBuffer[] = [];
+  private sceneLayout: GPUBindGroupLayout;
+  private bloomLayout: GPUBindGroupLayout;
+  private compLayout: GPUBindGroupLayout;
+  private shadowBinds: GPUBindGroup[] = [];
+  private sceneBind: GPUBindGroup | null = null;
+  private compBind: GPUBindGroup | null = null;
+  private bloomBinds: { down: GPUBindGroup[]; up: GPUBindGroup[] } = { down: [], up: [] };
+  private linear: GPUSampler;
+  private compare: GPUSampler;
+
   private skyPipe: GPURenderPipeline;
+  private meshPipe: GPURenderPipeline;
   private precipPipe: GPURenderPipeline;
+  private shadowPipe: GPURenderPipeline;
+  private downPipe: GPURenderPipeline;
+  private upPipe: GPURenderPipeline;
+  private compPipe: GPURenderPipeline;
+
   private meshes = new Map<string, GpuMesh>();
   private instBuf: GPUBuffer | null = null;
   private instData = new Float32Array(0);
-  private color: GPUTexture | null = null;
+  private msaa: GPUTexture | null = null;
   private depth: GPUTexture | null = null;
+  private hdr: GPUTexture | null = null;
+  private bloom: GPUTexture | null = null;
+  private bloomViews: GPUTextureView[] = [];
+  private offscreen: GPUTexture | null = null;
+  private shadowTex: GPUTexture | null = null;
+  private shadowViews: GPUTextureView[] = [];
   private adaptiveBias = 0;
+  private staticLightsOf: Obj[] | null = null;
+  private staticLights: Obj[] = [];
 
   /**
    * With a canvas: live preview presented to the screen.
@@ -57,51 +97,72 @@ export class Renderer {
     this.format = canvas ? navigator.gpu.getPreferredCanvasFormat() : 'rgba8unorm';
     this.ctx?.configure({ device, format: this.format, alphaMode: 'opaque' });
 
-    this.uniform = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const layout = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: {} }],
-    });
-    this.bind = device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: this.uniform } }] });
-    const pl = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-    const ms = { count: SAMPLES };
+    const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT;
+    this.uniform = device.createBuffer({ size: UNIFORM_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.lightBuf = device.createBuffer({ size: MAX_LIGHTS * FLOATS_PER_LIGHT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    this.compare = device.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' });
+
+    this.sceneLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: V | F, buffer: {} },
+      { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+      { binding: 2, visibility: F, sampler: { type: 'comparison' } },
+      { binding: 3, visibility: F, buffer: { type: 'read-only-storage' } },
+    ] });
+    const shadowLayout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: V, buffer: {} }] });
+    this.bloomLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: F, texture: {} },
+      { binding: 1, visibility: F, sampler: {} },
+    ] });
+    this.compLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: V | F, buffer: {} },
+      { binding: 1, visibility: F, texture: {} },
+      { binding: 2, visibility: F, sampler: {} },
+      { binding: 3, visibility: F, texture: {} },
+    ] });
+    for (let c = 0; c < CASCADES; c++) {
+      const buf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.shadowUniforms.push(buf);
+      this.shadowBinds.push(device.createBindGroup({ layout: shadowLayout, entries: [{ binding: 0, resource: { buffer: buf } }] }));
+    }
+
+    const layout = (l: GPUBindGroupLayout) => device.createPipelineLayout({ bindGroupLayouts: [l] });
+    const scenePL = layout(this.sceneLayout);
     const module = (code: string) => device.createShaderModule({ code });
+    const ms = { count: SAMPLES };
+    const instanceBuffers: GPUVertexBufferLayout[] = [
+      { arrayStride: 24, attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+      ] },
+      { arrayStride: FLOATS_PER_INSTANCE * 4, stepMode: 'instance', attributes: [
+        { shaderLocation: 2, offset: 0, format: 'float32x4' },
+        { shaderLocation: 3, offset: 16, format: 'float32x4' },
+        { shaderLocation: 4, offset: 32, format: 'float32x4' },
+      ] },
+    ];
 
     const sky = module(SKY);
     this.skyPipe = device.createRenderPipeline({
-      layout: pl, multisample: ms,
+      layout: scenePL, multisample: ms,
       vertex: { module: sky, entryPoint: 'vs' },
-      fragment: { module: sky, entryPoint: 'fs', targets: [{ format: this.format }] },
+      fragment: { module: sky, entryPoint: 'fs', targets: [{ format: HDR }] },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
     });
-
     const mesh = module(MESH);
     this.meshPipe = device.createRenderPipeline({
-      layout: pl, multisample: ms,
-      vertex: {
-        module: mesh, entryPoint: 'vs',
-        buffers: [
-          { arrayStride: 24, attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x3' },
-          ] },
-          { arrayStride: FLOATS_PER_INSTANCE * 4, stepMode: 'instance', attributes: [
-            { shaderLocation: 2, offset: 0, format: 'float32x4' },
-            { shaderLocation: 3, offset: 16, format: 'float32x4' },
-            { shaderLocation: 4, offset: 32, format: 'float32x4' },
-          ] },
-        ],
-      },
-      fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: this.format }] },
+      layout: scenePL, multisample: ms,
+      vertex: { module: mesh, entryPoint: 'vs', buffers: instanceBuffers },
+      fragment: { module: mesh, entryPoint: 'fs', targets: [{ format: HDR }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
     });
-
     const precip = module(PRECIP);
     this.precipPipe = device.createRenderPipeline({
-      layout: pl, multisample: ms,
+      layout: scenePL, multisample: ms,
       vertex: { module: precip, entryPoint: 'vs' },
       fragment: { module: precip, entryPoint: 'fs', targets: [{
-        format: this.format,
+        format: HDR,
         blend: {
           color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
           alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -109,6 +170,33 @@ export class Renderer {
       }] },
       primitive: { topology: 'line-list' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+    });
+    const shadow = module(SHADOW);
+    this.shadowPipe = device.createRenderPipeline({
+      layout: layout(shadowLayout),
+      vertex: { module: shadow, entryPoint: 'vs', buffers: instanceBuffers },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: SHADOW_FORMAT, depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2 },
+    });
+    const bloom = module(BLOOM);
+    this.downPipe = device.createRenderPipeline({
+      layout: layout(this.bloomLayout),
+      vertex: { module: bloom, entryPoint: 'vs' },
+      fragment: { module: bloom, entryPoint: 'down', targets: [{ format: HDR }] },
+    });
+    this.upPipe = device.createRenderPipeline({
+      layout: layout(this.bloomLayout),
+      vertex: { module: bloom, entryPoint: 'vs' },
+      fragment: { module: bloom, entryPoint: 'up', targets: [{
+        format: HDR,
+        blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } },
+      }] },
+    });
+    const comp = module(COMPOSITE);
+    this.compPipe = device.createRenderPipeline({
+      layout: layout(this.compLayout),
+      vertex: { module: comp, entryPoint: 'vs' },
+      fragment: { module: comp, entryPoint: 'fs', targets: [{ format: this.format }] },
     });
   }
 
@@ -126,16 +214,50 @@ export class Renderer {
     return m;
   }
 
+  private shadowMap(size: number) {
+    if (this.shadowTex && this.shadowTex.width === size) return;
+    this.shadowTex?.destroy();
+    this.shadowTex = this.device.createTexture({
+      size: { width: size, height: size, depthOrArrayLayers: CASCADES }, format: SHADOW_FORMAT,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowViews = Array.from({ length: CASCADES }, (_, c) =>
+      this.shadowTex!.createView({ dimension: '2d', baseArrayLayer: c, arrayLayerCount: 1 }));
+    this.sceneBind = this.device.createBindGroup({ layout: this.sceneLayout, entries: [
+      { binding: 0, resource: { buffer: this.uniform } },
+      { binding: 1, resource: this.shadowTex.createView({ dimension: '2d-array' }) },
+      { binding: 2, resource: this.compare },
+      { binding: 3, resource: { buffer: this.lightBuf } },
+    ] });
+  }
+
   private targets(w: number, h: number) {
-    if (this.color && this.color.width === w && this.color.height === h) return;
-    this.color?.destroy();
-    this.depth?.destroy();
-    this.offscreen?.destroy();
+    if (this.hdr && this.hdr.width === w && this.hdr.height === h) return;
+    for (const t of [this.msaa, this.depth, this.hdr, this.bloom, this.offscreen]) t?.destroy();
     const size = { width: w, height: h };
-    if (!this.canvas)
-      this.offscreen = this.device.createTexture({ size, format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-    this.color = this.device.createTexture({ size, sampleCount: SAMPLES, format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    this.depth = this.device.createTexture({ size, sampleCount: SAMPLES, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const RA = GPUTextureUsage.RENDER_ATTACHMENT, TB = GPUTextureUsage.TEXTURE_BINDING;
+    this.msaa = this.device.createTexture({ size, sampleCount: SAMPLES, format: HDR, usage: RA });
+    this.depth = this.device.createTexture({ size, sampleCount: SAMPLES, format: 'depth24plus', usage: RA });
+    this.hdr = this.device.createTexture({ size, format: HDR, usage: RA | TB });
+    this.offscreen = this.canvas ? null : this.device.createTexture({ size, format: this.format, usage: RA | GPUTextureUsage.COPY_SRC });
+    const bw = Math.max(1, w >> 1), bh = Math.max(1, h >> 1);
+    const levels = Math.max(1, Math.min(6, Math.floor(Math.log2(Math.min(bw, bh))) - 2));
+    this.bloom = this.device.createTexture({ size: { width: bw, height: bh }, format: HDR, mipLevelCount: levels, usage: RA | TB });
+    this.bloomViews = Array.from({ length: levels }, (_, i) => this.bloom!.createView({ baseMipLevel: i, mipLevelCount: 1 }));
+    const bind = (view: GPUTextureView) => this.device.createBindGroup({ layout: this.bloomLayout, entries: [
+      { binding: 0, resource: view }, { binding: 1, resource: this.linear },
+    ] });
+    const hdrView = this.hdr.createView();
+    this.bloomBinds = {
+      down: this.bloomViews.map((_, i) => bind(i === 0 ? hdrView : this.bloomViews[i - 1])),
+      up: this.bloomViews.map((v) => bind(v)),
+    };
+    this.compBind = this.device.createBindGroup({ layout: this.compLayout, entries: [
+      { binding: 0, resource: { buffer: this.uniform } },
+      { binding: 1, resource: hdrView },
+      { binding: 2, resource: this.linear },
+      { binding: 3, resource: this.bloomViews[0] },
+    ] });
   }
 
   /** Adaptive quality: nudge the LOD bias towards a 60 fps frame budget. */
@@ -156,93 +278,205 @@ export class Renderer {
       h = size?.height ?? 720;
     }
     this.targets(w, h);
+    this.shadowMap(lodMode === 'low' ? 1024 : 2048);
 
     const { camera, env } = frame;
-    const proj = perspective(camera.fov, w / h, 0.3, 8000);
-    const view = lookAt(camera.eye, camera.target);
-    const viewProj = multiply(proj, view);
-    const u = new Float32Array(64);
-    u.set(viewProj, 0);
-    u.set(invert(viewProj), 16);
-    u.set([...camera.eye, frame.t], 32);
-    u.set([...env.sunDir, env.sunIntensity], 36);
-    u.set([...env.sunColor, env.night], 40);
-    u.set([...env.zenith, STYLES.indexOf(style)], 44);
-    u.set([...env.horizon, env.fogDensity], 48);
-    u.set([env.exposure, env.wetness, w, h], 52);
-    u.set([env.precip, env.precipSpeed, env.precipLength, env.windX], 56);
-    this.device.queue.writeBuffer(this.uniform, 0, u);
-
-    // Culling, LOD selection and bucketing by (mesh, lod).
-    const bias = typeof lodMode === 'number' ? 0 : lodMode === 'low' ? -1 : lodMode === 'high' ? 1 : lodMode === 'medium' ? 0 : this.adaptiveBias;
-    const planes = frustumPlanes(viewProj);
-    const pxPerUnit = h / (2 * Math.tan(camera.fov / 2));
-    const fogCull = env.fogDensity > 0 ? 2.6 / env.fogDensity : Infinity;
-    const buckets = new Map<string, Obj[]>();
-    let culled = 0;
+    const aspect = w / h;
+    const viewProj = multiply(perspective(camera.fov, aspect, 0.3, 8000), lookAt(camera.eye, camera.target));
     const eye: Vec3 = camera.eye;
-    const consider = (o: Obj) => {
-      for (const p of planes) if (p[0] * o.p[0] + p[1] * o.p[1] + p[2] * o.p[2] + p[3] < -o.rad) { culled++; return; }
-      const d = Math.hypot(o.p[0] - eye[0], o.p[1] - eye[1], o.p[2] - eye[2]);
-      if (d - o.rad > fogCull) { culled++; return; }
-      const lod = typeof lodMode === 'number' ? lodMode : selectLod(o.mesh, o.rad, d, pxPerUnit, bias);
-      const key = `${o.mesh}:${lod}`;
-      let b = buckets.get(key);
-      if (!b) buckets.set(key, (b = []));
-      b.push(o);
-    };
-    for (const o of statics) consider(o);
-    for (const o of frame.dynamic) consider(o);
+    const fogCull = env.fogDensity > 0 ? 2.6 / env.fogDensity : Infinity;
+    const bias = typeof lodMode === 'number' ? 0 : lodMode === 'low' ? -1 : lodMode === 'high' ? 1 : lodMode === 'medium' ? 0 : this.adaptiveBias;
+    const pxPerUnit = h / (2 * Math.tan(camera.fov / 2));
+    const all = (fn: (o: Obj) => void) => { for (const o of statics) fn(o); for (const o of frame.dynamic) fn(o); };
 
+    // ---- visible instances, bucketed by (mesh, lod) --------------------------------------
+    let culled = 0;
+    const visible = this.bucket(frustumPlanes(viewProj), (o, d) => {
+      if (d - o.rad > fogCull) return -1;
+      return typeof lodMode === 'number' ? lodMode : selectLod(o.mesh, o.rad, d, pxPerUnit, bias);
+    }, eye, all, () => culled++);
+
+    // ---- shadow cascades ------------------------------------------------------------------
+    const shadowFar = Math.min(SHADOW_FAR, fogCull);
+    const shadowsOn = env.shadows && env.sunIntensity > 0.05 && shadowFar > 1;
+    const split = Math.min(CASCADE_SPLIT, shadowFar * 0.5);
+    const cascades: { vp: Float32Array; texel: number; buckets: Map<string, Obj[]> }[] = [];
+    let shadowCasters = 0;
+    if (shadowsOn) {
+      const fwd = norm(sub(camera.target, eye));
+      const tanY = Math.tan(camera.fov / 2), tanX = tanY * aspect;
+      const splits = [0.3, split, shadowFar];
+      const res = this.shadowTex!.width;
+      for (let c = 0; c < CASCADES; c++) {
+        const near = splits[c], far = splits[c + 1];
+        const centre = add(eye, scale(fwd, (near + far) / 2));
+        const radius = Math.ceil(Math.hypot((far - near) / 2, far * tanX, far * tanY));
+        const vp = this.cascadeMatrix(centre, radius, env.sunDir, res);
+        const buckets = this.bucket(frustumPlanes(vp), (o, d) => {
+          if (o.m === MAT.ground) return -1;
+          return selectLod(o.mesh, o.rad, d, pxPerUnit, bias - 1);
+        }, eye, all, () => {});
+        for (const b of buckets.values()) shadowCasters += b.length;
+        cascades.push({ vp, texel: (2 * radius) / res, buckets });
+      }
+      cascades.forEach((c, i) => this.device.queue.writeBuffer(this.shadowUniforms[i], 0, c.vp));
+    }
+
+    // ---- instance data ----------------------------------------------------------------------
     let total = 0;
-    for (const b of buckets.values()) total += b.length;
+    for (const list of [visible, ...cascades.map((c) => c.buckets)]) for (const b of list.values()) total += b.length;
     if (this.instData.length < total * FLOATS_PER_INSTANCE) {
       const cap = Math.max(1024, total * 2);
       this.instData = new Float32Array(cap * FLOATS_PER_INSTANCE);
       this.instBuf?.destroy();
       this.instBuf = this.device.createBuffer({ size: this.instData.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     }
-    const draws: { mesh: GpuMesh; first: number; count: number }[] = [];
     let n = 0, triangles = 0;
-    for (const [key, list] of buckets) {
-      const [kind, lod] = key.split(':');
-      const mesh = this.gpuMesh(kind as MeshKind, +lod);
-      draws.push({ mesh, first: n, count: list.length });
-      triangles += mesh.triangles * list.length;
-      for (const o of list) {
-        this.instData.set([o.p[0], o.p[1], o.p[2], o.r, o.s[0], o.s[1], o.s[2], o.e, o.c[0], o.c[1], o.c[2], o.m], n * FLOATS_PER_INSTANCE);
-        n++;
+    const pack = (buckets: Map<string, Obj[]>, count: boolean): Draw[] => {
+      const draws: Draw[] = [];
+      for (const [key, list] of buckets) {
+        const [kind, lod] = key.split(':');
+        const mesh = this.gpuMesh(kind as MeshKind, +lod);
+        draws.push({ mesh, first: n, count: list.length });
+        if (count) triangles += mesh.triangles * list.length;
+        for (const o of list) {
+          const k = n * FLOATS_PER_INSTANCE, d = this.instData;
+          d[k] = o.p[0]; d[k + 1] = o.p[1]; d[k + 2] = o.p[2]; d[k + 3] = o.r;
+          d[k + 4] = o.s[0]; d[k + 5] = o.s[1]; d[k + 6] = o.s[2]; d[k + 7] = o.e;
+          d[k + 8] = o.c[0]; d[k + 9] = o.c[1]; d[k + 10] = o.c[2]; d[k + 11] = o.m;
+          n++;
+        }
       }
-    }
+      return draws;
+    };
+    const mainDraws = pack(visible, true);
+    const shadowDraws = cascades.map((c) => pack(c.buckets, false));
     if (n) this.device.queue.writeBuffer(this.instBuf!, 0, this.instData, 0, n * FLOATS_PER_INSTANCE);
 
+    // ---- lights ---------------------------------------------------------------------------
+    const lightCount = this.uploadLights(frame, statics, viewProj, eye);
+
+    // ---- uniforms -------------------------------------------------------------------------
+    const u = new Float32Array(UNIFORM_FLOATS);
+    u.set(viewProj, 0);
+    u.set(invert(viewProj), 16);
+    u.set([...eye, frame.t], 32);
+    u.set([...env.sunDir, env.sunIntensity], 36);
+    u.set([...env.sunColor, env.night], 40);
+    u.set([...env.zenith, STYLES.indexOf(style)], 44);
+    u.set([...env.horizon, env.fogDensity], 48);
+    u.set([env.exposure, env.wetness, w, h], 52);
+    u.set([env.precip, env.precipSpeed, env.precipLength, env.windX], 56);
+    cascades.forEach((c, i) => u.set(c.vp, 60 + i * 16));
+    u.set([split, cascades[0]?.texel ?? 0, cascades[1]?.texel ?? 0, shadowsOn ? 1 : 0], 92);
+    // Bloom: a small share of the blurred image (the up chain sums all levels, hence the divide).
+    u.set([lightCount, (0.02 + 0.1 * env.bloom) / this.bloomViews.length, shadowFar, 0], 96);
+    this.device.queue.writeBuffer(this.uniform, 0, u);
+
+    // ---- encode -------------------------------------------------------------------------
     const enc = this.device.createCommandEncoder();
-    const pass = enc.beginRenderPass({
+    const drawAll = (pass: GPURenderPassEncoder, draws: Draw[]) => {
+      if (!draws.length) return;
+      pass.setVertexBuffer(1, this.instBuf!);
+      for (const d of draws) {
+        pass.setVertexBuffer(0, d.mesh.vbuf);
+        pass.setIndexBuffer(d.mesh.ibuf, 'uint32');
+        pass.drawIndexed(d.mesh.count, d.count, 0, 0, d.first);
+      }
+    };
+    shadowDraws.forEach((draws, c) => {
+      const pass = enc.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: { view: this.shadowViews[c], depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 },
+      });
+      pass.setPipeline(this.shadowPipe);
+      pass.setBindGroup(0, this.shadowBinds[c]);
+      drawAll(pass, draws);
+      pass.end();
+    });
+
+    const scene = enc.beginRenderPass({
       colorAttachments: [{
-        view: this.color!.createView(),
-        resolveTarget: (this.ctx ? this.ctx.getCurrentTexture() : this.offscreen!).createView(),
+        view: this.msaa!.createView(), resolveTarget: this.hdr!.createView(),
         loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: 1 },
       }],
       depthStencilAttachment: { view: this.depth!.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 1 },
     });
-    pass.setBindGroup(0, this.bind);
-    pass.setPipeline(this.skyPipe);
-    pass.draw(3);
-    pass.setPipeline(this.meshPipe);
-    if (n) pass.setVertexBuffer(1, this.instBuf!);
-    for (const d of draws) {
-      pass.setVertexBuffer(0, d.mesh.vbuf);
-      pass.setIndexBuffer(d.mesh.ibuf, 'uint32');
-      pass.drawIndexed(d.mesh.count, d.count, 0, 0, d.first);
-    }
+    scene.setBindGroup(0, this.sceneBind!);
+    scene.setPipeline(this.skyPipe);
+    scene.draw(3);
+    scene.setPipeline(this.meshPipe);
+    drawAll(scene, mainDraws);
     const drops = Math.round(env.precip * (env.precipSpeed < 5 ? 12000 : 30000));
     if (drops) {
-      pass.setPipeline(this.precipPipe);
-      pass.draw(drops * 2);
+      scene.setPipeline(this.precipPipe);
+      scene.draw(drops * 2);
     }
-    pass.end();
+    scene.end();
+
+    const fullscreen = (view: GPUTextureView, pipe: GPURenderPipeline, bind: GPUBindGroup, load: GPULoadOp) => {
+      const pass = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: load, storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bind);
+      pass.draw(3);
+      pass.end();
+    };
+    const levels = this.bloomViews.length;
+    for (let i = 0; i < levels; i++) fullscreen(this.bloomViews[i], this.downPipe, this.bloomBinds.down[i], 'clear');
+    for (let i = levels - 1; i > 0; i--) fullscreen(this.bloomViews[i - 1], this.upPipe, this.bloomBinds.up[i], 'load');
+    const out = (this.ctx ? this.ctx.getCurrentTexture() : this.offscreen!).createView();
+    fullscreen(out, this.compPipe, this.compBind!, 'clear');
     this.device.queue.submit([enc.finish()]);
-    return { triangles, instances: n, drawCalls: draws.length + 1 + (drops ? 1 : 0), culled, lodBias: bias };
+
+    const passes = shadowDraws.length + 1 + levels * 2;
+    return {
+      triangles, instances: n, culled, lodBias: bias, lights: lightCount, shadowCasters,
+      drawCalls: mainDraws.length + shadowDraws.reduce((s, d) => s + d.length, 0) + 1 + (drops ? 1 : 0) + passes - 1,
+    };
+  }
+
+  /** Frustum-cull and LOD-select objects into (mesh, lod) buckets. `lodOf` returns -1 to skip. */
+  private bucket(
+    planes: Float32Array[], lodOf: (o: Obj, distance: number) => number, eye: Vec3,
+    all: (fn: (o: Obj) => void) => void, onCull: () => void,
+  ): Map<string, Obj[]> {
+    const buckets = new Map<string, Obj[]>();
+    all((o) => {
+      for (const p of planes) if (p[0] * o.p[0] + p[1] * o.p[1] + p[2] * o.p[2] + p[3] < -o.rad) { onCull(); return; }
+      const d = Math.hypot(o.p[0] - eye[0], o.p[1] - eye[1], o.p[2] - eye[2]);
+      const lod = lodOf(o, d);
+      if (lod < 0) { onCull(); return; }
+      const key = `${o.mesh}:${lod}`;
+      let b = buckets.get(key);
+      if (!b) buckets.set(key, (b = []));
+      b.push(o);
+    });
+    return buckets;
+  }
+
+  /** Light-space matrix for one cascade, snapped to whole texels so shadows don't shimmer. */
+  private cascadeMatrix(centre: Vec3, radius: number, sunDir: Vec3, res: number): Float32Array {
+    const back = radius + 400;
+    const up: Vec3 = Math.abs(sunDir[1]) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+    const view = lookAt(add(centre, scale(sunDir, back)), centre, up);
+    const proj = ortho(radius, 0.1, back + radius);
+    let vp = multiply(proj, view);
+    const ox = (vp[12] * res) / 2, oy = (vp[13] * res) / 2;
+    proj[12] += ((Math.round(ox) - ox) * 2) / res;
+    proj[13] += ((Math.round(oy) - oy) * 2) / res;
+    vp = multiply(proj, view);
+    return vp;
+  }
+
+  /** Upload the lights that matter for this frame; returns how many. */
+  private uploadLights(frame: FrameState, statics: Obj[], viewProj: Float32Array, eye: Vec3): number {
+    if (this.staticLightsOf !== statics) {
+      this.staticLightsOf = statics;
+      this.staticLights = statics.filter((o) => o.light);
+    }
+    const { data, count } = packLights([...this.staticLights, ...frame.dynamic], frame.env.night, frustumPlanes(viewProj), eye, MAX_LIGHTS);
+    this.device.queue.writeBuffer(this.lightBuf, 0, data);
+    return count;
   }
 
   /** Read back the last headless frame as tightly packed RGBA8. */

@@ -26,6 +26,8 @@ export interface EnvironmentDesc {
   fog: number;
   wind: number;
   exposure: number;
+  shadows: boolean;
+  bloom: number;
 }
 export interface VehicleDesc {
   name: string;
@@ -36,6 +38,7 @@ export interface VehicleDesc {
   follow: 'main_road';
   lane: number;
   start_offset: number;
+  headlights: boolean;
 }
 export interface ObjectDesc {
   name: string;
@@ -135,6 +138,8 @@ export const SCHEMA: Record<string, BlockSpec> = {
       fog: { t: 'num', min: 0, max: 1, def: 0.05 },
       wind: { t: 'num', min: 0, max: 1, def: 0.2 },
       exposure: { t: 'num', min: 0.1, max: 8, def: 1 },
+      shadows: { t: 'bool', def: true },
+      bloom: { t: 'num', min: 0, max: 1, def: 0.5 },
     },
   },
   vehicle: {
@@ -147,6 +152,7 @@ export const SCHEMA: Record<string, BlockSpec> = {
       follow: { t: 'enum', values: ['main_road'], def: 'main_road' },
       lane: { t: 'num', min: -20, max: 20, def: -3.5, units: METRES },
       start_offset: { t: 'num', min: -20000, max: 20000, def: 0, units: METRES },
+      headlights: { t: 'bool', def: true },
     },
   },
   object: {

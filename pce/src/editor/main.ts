@@ -267,6 +267,8 @@ async function main() {
         `culled     ${r.culled}\n` +
         `triangles  ${r.triangles.toLocaleString('en')}\n` +
         `draw calls ${r.drawCalls}\n` +
+        `lights     ${r.lights}\n` +
+        `shadow obj ${r.shadowCasters}\n` +
         `lod bias   ${r.lodBias.toFixed(2)}\n` +
         `seed       ${scene.seed}`;
     }

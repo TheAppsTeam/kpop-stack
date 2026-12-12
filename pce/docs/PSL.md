@@ -41,10 +41,12 @@ value    := 12 | 12.5 | 35mm | 2min | "text" | ident | 23:30 | [x, y, z]
 | `rain_intensity` | 0–1 (интенсивность дождя или снега) | 0.5 |
 | `fog`, `wind` | 0–1 | 0.05, 0.2 |
 | `exposure` | 0.1–8 | 1 |
+| `shadows` | `true` `false` (тени от солнца и луны) | `true` |
+| `bloom` | 0–1 (свечение ярких источников) | 0.5 |
 
 ## vehicle("name")
 
-`generator` (`sedan` `suv` `truck`), `color` (имя или `"#rrggbb"`), `material` (`matte` `metallic` `glossy`), `speed` (км/ч; `ms` — м/с), `follow: main_road`, `lane` (смещение по X, м), `start_offset` (м).
+`generator` (`sedan` `suv` `truck`), `color` (имя или `"#rrggbb"`), `material` (`matte` `metallic` `glossy`), `speed` (км/ч; `ms` — м/с), `follow: main_road`, `lane` (смещение по X, м), `start_offset` (м), `headlights` (`true` `false`: фары и стоп-сигналы светят на сцену; днём слабее) — по умолчанию `true`.
 
 ## object("name")
 

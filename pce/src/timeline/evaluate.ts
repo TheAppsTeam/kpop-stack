@@ -11,6 +11,7 @@ export interface EnvState {
   zenith: Vec3; horizon: Vec3; fogDensity: number;
   precip: number; precipSpeed: number; precipLength: number; windX: number;
   wetness: number; exposure: number;
+  shadows: boolean; bloom: number;
 }
 export interface FrameState {
   t: number;
@@ -111,5 +112,7 @@ export function evalEnvironment(env: EnvironmentDesc): EnvState {
     windX: env.wind * (snow ? 1.5 : 0.25),
     wetness: rain ? Math.min(1, 0.35 + precip) : 0,
     exposure: env.exposure * (1 + night * 0.5),
+    shadows: env.shadows,
+    bloom: env.bloom,
   };
 }

@@ -35,7 +35,9 @@ function buildCity(scene: SceneDesc, out: Obj[], half: number) {
     for (const sx of [-1, 1]) {
       const x = sx * (rw / 2 + 1);
       out.push(obj('cylinder', [x, 3.5, z], [0.16, 7, 0.16], [0.08, 0.08, 0.09], MAT.metallic));
-      out.push(obj('sphere', [x, 7.1, z], [0.6, 0.6, 0.6], [1, 0.78, 0.5], MAT.glossy, 6));
+      const globe = obj('sphere', [x, 7.1, z], [0.6, 0.6, 0.6], [1, 0.78, 0.5], MAT.glossy, 6);
+      globe.light = { c: [1, 0.72, 0.42], i: 60, r: 26, night: true };
+      out.push(globe);
     }
 
   // Buildings on a jittered grid, never on the road.
