@@ -1,15 +1,20 @@
 // Procedural audio: every sound is synthesised from noise and oscillators, driven by the
-// same frame state as the picture (no audio files).
+// same frame state as the picture (no audio files). The same engine drives the live preview
+// (AudioContext) and the offline render for export (OfflineAudioContext): every parameter
+// change is scheduled at an explicit time, and the noise comes from a seeded generator, so
+// an export sounds the same every time.
 import type { Vec3 } from '../core/math.ts';
 import type { SceneDesc } from '../psl/compile.ts';
 import type { FrameState } from '../timeline/evaluate.ts';
+import { evaluate } from '../timeline/evaluate.ts';
+import { mulberry32 } from '../core/rng.ts';
 
 interface Voice { pan: PannerNode; gain: GainNode; oscs: OscillatorNode[]; filter: BiquadFilterNode; }
 
 export class AudioEngine {
-  readonly ctx = new AudioContext();
+  readonly ctx: BaseAudioContext;
   readonly output: GainNode;
-  readonly recordTap: MediaStreamAudioDestinationNode;
+  private rand: () => number;
   private rain: GainNode;
   private wind: GainNode;
   private windFilter: BiquadFilterNode;
@@ -17,12 +22,12 @@ export class AudioEngine {
   private reverbSend: GainNode;
   private voices = new Map<string, Voice>();
 
-  constructor() {
-    const c = this.ctx;
+  constructor(ctx: BaseAudioContext = new AudioContext(), seed = 1) {
+    const c = (this.ctx = ctx);
+    this.rand = mulberry32(seed);
     this.output = c.createGain();
+    this.output.gain.value = 0;
     this.output.connect(c.destination);
-    this.recordTap = c.createMediaStreamDestination();
-    this.output.connect(this.recordTap);
 
     // Shared reverb: a convolver fed with a synthesised, exponentially decaying impulse.
     const reverb = c.createConvolver();
@@ -55,7 +60,7 @@ export class AudioEngine {
   private noiseSource(): AudioBufferSourceNode {
     const b = this.ctx.createBuffer(1, this.ctx.sampleRate * 2, this.ctx.sampleRate);
     const d = b.getChannelData(0);
-    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    for (let i = 0; i < d.length; i++) d[i] = this.rand() * 2 - 1;
     const s = this.ctx.createBufferSource();
     s.buffer = b;
     s.loop = true;
@@ -68,7 +73,7 @@ export class AudioEngine {
     const d = b.getChannelData(0);
     let last = 0;
     for (let i = 0; i < d.length; i++) {
-      last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02;
+      last = (last + 0.02 * (this.rand() * 2 - 1)) / 1.02;
       d[i] = last * 3.5;
     }
     const s = this.ctx.createBufferSource();
@@ -83,7 +88,7 @@ export class AudioEngine {
     const b = this.ctx.createBuffer(2, len, this.ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const d = b.getChannelData(ch);
-      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      for (let i = 0; i < len; i++) d[i] = (this.rand() * 2 - 1) * Math.pow(1 - i / len, decay);
     }
     return b;
   }
@@ -116,9 +121,11 @@ export class AudioEngine {
     return v;
   }
 
-  update(scene: SceneDesc, frame: FrameState, enabled: boolean): void {
-    const c = this.ctx, now = c.currentTime, a = scene.audio, env = scene.environment;
+  /** Schedule the sound for one frame state at context time `now` (default: right now). */
+  update(scene: SceneDesc, frame: FrameState, enabled: boolean, now = this.ctx.currentTime): void {
+    const c = this.ctx, a = scene.audio, env = scene.environment;
     const smooth = (p: AudioParam, v: number) => p.setTargetAtTime(v, now, 0.08);
+    const set = (p: AudioParam, v: number) => p.setValueAtTime(v, now);
     smooth(this.output.gain, enabled ? a.volume : 0);
     smooth(this.rain.gain, a.rain === 'procedural' && env.weather === 'rain' ? 0.35 * env.rain_intensity : 0);
     smooth(this.wind.gain, a.wind === 'procedural' ? 0.25 * env.wind : 0);
@@ -132,13 +139,13 @@ export class AudioEngine {
     const f: Vec3 = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
     const fl = Math.hypot(...f) || 1;
     if (L.positionX) {
-      L.positionX.value = eye[0]; L.positionY.value = eye[1]; L.positionZ.value = eye[2];
-      L.forwardX.value = f[0] / fl; L.forwardY.value = f[1] / fl; L.forwardZ.value = f[2] / fl;
-      L.upX.value = 0; L.upY.value = 1; L.upZ.value = 0;
+      set(L.positionX, eye[0]); set(L.positionY, eye[1]); set(L.positionZ, eye[2]);
+      set(L.forwardX, f[0] / fl); set(L.forwardY, f[1] / fl); set(L.forwardZ, f[2] / fl);
+      set(L.upX, 0); set(L.upY, 1); set(L.upZ, 0);
     }
     for (const s of frame.sources) {
       const v = this.voice(s.name, a.spatial);
-      v.pan.positionX.value = s.pos[0]; v.pan.positionY.value = s.pos[1] + 0.5; v.pan.positionZ.value = s.pos[2];
+      set(v.pan.positionX, s.pos[0]); set(v.pan.positionY, s.pos[1] + 0.5); set(v.pan.positionZ, s.pos[2]);
       const f0 = 32 + s.speed * 0.9;
       smooth(v.oscs[0].frequency, f0);
       smooth(v.oscs[1].frequency, f0 * 0.5);
@@ -147,4 +154,22 @@ export class AudioEngine {
     }
     for (const [name, v] of this.voices) if (!frame.sources.some((s) => s.name === name)) smooth(v.gain.gain, 0);
   }
+}
+
+/** Control rate of the offline render: parameter updates per second of film. */
+const OFFLINE_RATE = 50;
+
+/**
+ * Render the whole soundtrack offline, faster than real time and sample-exact with the
+ * picture: the scene is evaluated at fixed steps and each step is scheduled in advance.
+ */
+export async function renderSoundtrack(scene: SceneDesc, sampleRate = 48000, channels = 2): Promise<AudioBuffer> {
+  const ctx = new OfflineAudioContext(channels, Math.ceil(scene.duration * sampleRate), sampleRate);
+  const engine = new AudioEngine(ctx, scene.seed);
+  const steps = Math.ceil(scene.duration * OFFLINE_RATE);
+  for (let i = 0; i <= steps; i++) {
+    const t = Math.min(i / OFFLINE_RATE, scene.duration);
+    engine.update(scene, evaluate(scene, t), true, t);
+  }
+  return ctx.startRendering();
 }

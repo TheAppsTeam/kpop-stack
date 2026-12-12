@@ -89,6 +89,18 @@ export class Renderer {
     return new Renderer(canvas, adapter, device);
   }
 
+  /** Release everything this renderer owns, its GPU device included. */
+  destroy() {
+    for (const t of [this.msaa, this.depth, this.hdr, this.bloom, this.offscreen, this.shadowTex]) t?.destroy();
+    this.msaa = this.depth = this.hdr = this.bloom = this.offscreen = this.shadowTex = null;
+    this.instBuf?.destroy();
+    this.instBuf = null;
+    this.instData = new Float32Array(0);
+    for (const m of this.meshes.values()) { m.vbuf.destroy(); m.ibuf.destroy(); }
+    this.meshes.clear();
+    this.device.destroy();
+  }
+
   private constructor(canvas: HTMLCanvasElement | null, adapter: GPUAdapter, device: GPUDevice) {
     this.canvas = canvas;
     this.adapter = adapter;

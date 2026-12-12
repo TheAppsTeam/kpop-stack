@@ -1,5 +1,6 @@
 // PCE Studio: PSL editor + live WebGPU preview + timeline + procedural audio + export.
 import { AudioEngine } from '../audio/engine.ts';
+import { exportFilm } from '../export/film.ts';
 import { setupAIPanel } from './ai-panel.ts';
 import type { Block, Diagnostic } from '../psl/ast.ts';
 import { compile, compileBlocks, STYLES, type SceneDesc, type Style } from '../psl/compile.ts';
@@ -80,7 +81,7 @@ let t = 0;
 let playing = true;
 let audio: AudioEngine | null = null;
 let audioOn = false;
-let recorder: MediaRecorder | null = null;
+let exporting: AbortController | null = null;
 
 function showDiagnostics(diags: Diagnostic[]) {
   diagList.replaceChildren(
@@ -184,36 +185,62 @@ scrub.oninput = () => {
   if (scene) t = (+scrub.value / 1000) * scene.duration;
 };
 audioBtn.onclick = async () => {
-  audio ??= new AudioEngine();
-  await audio.ctx.resume();
+  audio ??= new AudioEngine(new AudioContext(), scene?.seed ?? 1);
+  await (audio.ctx as AudioContext).resume();
   audioOn = !audioOn;
   audioBtn.textContent = audioOn ? 'Mute sound' : 'Enable sound';
 };
 
-// Real-time export through MediaRecorder. Deterministic offline export (WebCodecs + muxer,
-// frames rendered slower than real time) is planned: see docs/ROADMAP.md.
+// Cinematic Export: frame-exact, rendered offline by a headless renderer on its own GPU
+// device, so a lost preview canvas cannot break a long render. The preview pauses meanwhile.
+let liveRenderer: Renderer | null = null;
+
 exportBtn.onclick = async () => {
-  if (!scene || recorder) return;
-  const canvas = $<HTMLCanvasElement>('view');
-  const stream = canvas.captureStream(30);
-  if (audio && audioOn) for (const tr of audio.recordTap.stream.getAudioTracks()) stream.addTrack(tr);
-  const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((m) => MediaRecorder.isTypeSupported(m));
-  const chunks: Blob[] = [];
-  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12_000_000 });
-  recorder.ondataavailable = (e) => chunks.push(e.data);
-  recorder.onstop = () => {
+  if (!scene || exporting || !liveRenderer) return;
+  const [width, height] = $<HTMLSelectElement>('exRes').value.split('x').map(Number);
+  const fps = +$<HTMLSelectElement>('exFps').value;
+  const style = (styleSel.value || scene.style) as Style;
+  const lodMode: LodMode = lodSel.value === 'scene' || lodSel.value === 'adaptive' ? scene.quality : +lodSel.value;
+  const bar = $<HTMLProgressElement>('exProgress');
+  const status = $('exStatus');
+  const cancel = $<HTMLButtonElement>('exCancel');
+  const film = scene, world = statics;
+  exporting = new AbortController();
+  exportBtn.disabled = true;
+  cancel.disabled = false;
+  cancel.onclick = () => exporting?.abort();
+  bar.hidden = false;
+  bar.value = 0;
+  const t0 = performance.now();
+  let exportRenderer: Renderer | null = null;
+  try {
+    exportRenderer = await Renderer.create(null);
+    const r = await exportFilm(exportRenderer, film, world, {
+      width, height, fps, style, lodMode, audio: $<HTMLInputElement>('exAudio').checked, signal: exporting.signal,
+      onProgress: (p) => {
+        bar.value = p.phase === 'frames' ? p.frame / p.frames : p.phase === 'mux' ? 1 : 0;
+        const el = (performance.now() - t0) / 1000;
+        status.textContent = p.phase === 'sound' ? 'рендер звука…'
+          : p.phase === 'mux' ? 'сборка файла…'
+          : `кадр ${p.frame} / ${p.frames} · ${(p.frame / el).toFixed(1)} кадр/с`;
+      },
+    });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
-    a.download = `${scene!.name.replace(/\W+/g, '_')}.webm`;
+    a.href = URL.createObjectURL(r.blob);
+    a.download = `${film.name.replace(/\W+/g, '_') || 'film'}_${height}p${fps}.webm`;
     a.click();
-    recorder = null;
-    exportBtn.textContent = 'Export WebM';
-  };
-  t = 0;
-  playing = true;
-  playBtn.textContent = 'Pause';
-  exportBtn.textContent = 'Recording…';
-  recorder.start();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    status.textContent = `готово: кадров ${r.frames}, ${r.seconds.toFixed(1)} с, ${(r.bytes / 1e6).toFixed(1)} МБ\n` +
+      `${r.codec}${r.audio ? ' + opus' : ''} · ${((performance.now() - t0) / 1000).toFixed(1)} с на рендер`;
+  } catch (e) {
+    status.textContent = exporting?.signal.aborted ? 'экспорт отменён' : `ошибка: ${(e as Error).name}: ${(e as Error).message}`;
+  } finally {
+    exportRenderer?.destroy();
+    exporting = null;
+    exportBtn.disabled = false;
+    cancel.disabled = true;
+    bar.hidden = true;
+  }
 };
 
 async function main() {
@@ -235,6 +262,7 @@ async function main() {
     f.textContent = `${(e as Error).message} Use a browser with WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows).`;
     return;
   }
+  liveRenderer = renderer;
   renderer.device.lost.then((info) => {
     statusEl.textContent = `GPU device lost: ${info.message}`;
   });
@@ -244,11 +272,10 @@ async function main() {
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
     fps = fps * 0.95 + (1 / Math.max(dt, 1e-4)) * 0.05;
-    if (scene) {
+    if (scene && !exporting) {
       if (playing) t += dt;
       if (t >= scene.duration) {
-        if (recorder) recorder.stop();
-        t = recorder ? scene.duration : 0;
+        t = 0;
       }
       const st = evaluate(scene, t);
       const style = (styleSel.value || scene.style) as Style;

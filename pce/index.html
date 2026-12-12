@@ -42,6 +42,7 @@
   #scrub { width:100%; margin:0; }
   .row { display:flex; gap:6px; }
   .row > * { flex:1; }
+  #exProgress { width:100%; }
   .stat { font:11px ui-monospace, monospace; white-space:pre; color:var(--dim); }
   .ailog { max-height:220px; overflow:auto; display:flex; flex-direction:column; gap:6px; font-size:12px; }
   .ailog div { white-space:pre-wrap; padding:6px 8px; border-radius:6px; background:#0b0d12; }
@@ -110,7 +111,21 @@ camera { movement: orbit }</textarea>
   <h3>Audio</h3>
   <button id="audio">Enable sound</button>
   <h3>Export</h3>
-  <button id="export" class="primary">Export WebM</button>
+  <div class="row">
+    <select id="exRes" title="Resolution">
+      <option value="1280x720">720p</option>
+      <option value="1920x1080" selected>1080p</option>
+      <option value="2560x1440">1440p</option>
+      <option value="3840x2160">4K</option>
+    </select>
+    <select id="exFps" title="Frame rate">
+      <option>24</option><option selected>30</option><option>60</option>
+    </select>
+  </div>
+  <label class="note"><input id="exAudio" type="checkbox" checked> со звуком</label>
+  <div class="row"><button id="export" class="primary">Render film</button><button id="exCancel" disabled>Cancel</button></div>
+  <progress id="exProgress" max="1" value="0" hidden></progress>
+  <div id="exStatus" class="stat" style="white-space:pre-wrap"></div>
   <h3>Stats</h3>
   <div id="stats" class="stat"></div>
 </aside>
