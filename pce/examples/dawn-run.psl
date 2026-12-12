@@ -1,0 +1,27 @@
+scene("Dawn Run") {
+    seed: 84721
+    duration: 40s
+    style: cinematic
+    world { type: procedural_city area: 1200 buildings: 600 architecture: modern density: 0.85 }
+    environment {
+        time: 04:40
+        weather: rain
+        rain_intensity: 0.8
+        animate("time") { 0s: 04:40  100%: 07:10 }
+        animate("rain_intensity") { 0s: 0.8  40%: 0.6  75%: 0 }
+        animate("weather") { 0s: rain  75%: cloudy }
+    }
+    vehicle("hero_car") {
+        generator: sedan
+        color: red
+        material: metallic
+        speed: 0
+        animate("speed") { 0s: 0  8s: 90 ease_in }
+    }
+    camera {
+        lens: 50mm
+        movement: static
+        target: hero_car
+        animate("position") { 0s: [7, 1.6, -48]  8s: [9, 5, 40]  20s: [-10, 18, 260]  40s: [0, 70, 560] }
+    }
+}

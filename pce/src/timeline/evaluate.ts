@@ -2,8 +2,9 @@
 // function of (scene, t): scrubbing, looping and re-rendering always give the same frame.
 import { clamp, lerp3, norm, smoothstep, type Vec3 } from '../core/math.ts';
 import type { CameraDesc, EnvironmentDesc, SceneDesc } from '../psl/compile.ts';
-import type { Obj } from '../world/object.ts';
+import { MAT, obj, type Obj } from '../world/object.ts';
 import { poseVehicle, vehiclePosition } from '../world/vehicles.ts';
+import { applyAnimations } from './animate.ts';
 
 export interface CameraState {
   eye: Vec3; target: Vec3; fov: number;
@@ -22,13 +23,29 @@ export interface EnvState {
 }
 export interface FrameState {
   t: number;
+  /** The scene with every animated property sampled at t. */
+  scene: SceneDesc;
   camera: CameraState;
   env: EnvState;
   dynamic: Obj[];
   sources: { name: string; pos: Vec3; speed: number }[];
 }
 
-export function evaluate(scene: SceneDesc, t: number): FrameState {
+/** The scene at time t: every keyframed property replaced by its value at t. */
+export function sceneAt(scene: SceneDesc, t: number): SceneDesc {
+  if (!scene.animated) return scene;
+  return {
+    ...scene,
+    environment: applyAnimations(scene.environment, t),
+    audio: applyAnimations(scene.audio, t),
+    vehicles: scene.vehicles.map((v) => applyAnimations(v, t)),
+    objects: scene.objects.map((o) => applyAnimations(o, t)),
+    cameras: scene.cameras.map((c) => applyAnimations(c, t)),
+  };
+}
+
+export function evaluate(base: SceneDesc, t: number): FrameState {
+  const scene = sceneAt(base, t);
   const dynamic: Obj[] = [];
   const sources: FrameState['sources'] = [];
   const positions = new Map<string, Vec3>();
@@ -38,8 +55,12 @@ export function evaluate(scene: SceneDesc, t: number): FrameState {
     dynamic.push(...poseVehicle(v, p, 0));
     sources.push({ name: v.name, pos: p, speed: v.speed });
   }
-  for (const o of scene.objects) positions.set(o.name, o.position);
-  return { t, camera: evalCamera(scene, t, positions), env: evalEnvironment(scene.environment), dynamic, sources };
+  for (const o of scene.objects) {
+    positions.set(o.name, o.position);
+    // Animated objects move every frame; static ones are part of the generated world.
+    if (o.anim) dynamic.push(obj(o.shape, o.position, o.size, o.color, MAT[o.material], o.emissive, (o.rotation * Math.PI) / 180));
+  }
+  return { t, scene, camera: evalCamera(scene, t, positions), env: evalEnvironment(scene.environment), dynamic, sources };
 }
 
 const DEFAULT_CAMERA: CameraDesc = {
@@ -47,11 +68,16 @@ const DEFAULT_CAMERA: CameraDesc = {
   depth_of_field: false, aperture: 2.8, focus: -1, motion_blur: false, shutter: 180,
 };
 
+/** Index of the shot active at t (-1 when the scene has no camera block). */
+export function activeCameraIndex(scene: SceneDesc, t: number): number {
+  let i = scene.cameras.length ? 0 : -1;
+  scene.cameras.forEach((c, k) => { if (c.start <= t) i = k; });
+  return i;
+}
+
 export function activeCamera(scene: SceneDesc, t: number): CameraDesc {
-  if (!scene.cameras.length) return { ...DEFAULT_CAMERA, end: scene.duration };
-  let cam = scene.cameras[0];
-  for (const c of scene.cameras) if (c.start <= t) cam = c;
-  return cam;
+  const i = activeCameraIndex(scene, t);
+  return i < 0 ? { ...DEFAULT_CAMERA, end: scene.duration } : scene.cameras[i];
 }
 
 function evalCamera(scene: SceneDesc, t: number, positions: Map<string, Vec3>): CameraState {

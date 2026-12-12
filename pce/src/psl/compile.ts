@@ -5,6 +5,7 @@
 import type { Vec3 } from '../core/math.ts';
 import type { Block, Diagnostic, Prop, Value } from './ast.ts';
 import { parse } from './parser.ts';
+import { CURVES, type Animations, type Curve, type Key, type Track } from '../timeline/animate.ts';
 
 export const STYLES = ['low_poly', 'cel', 'stylized', 'realistic', 'cinematic'] as const;
 export type Style = (typeof STYLES)[number];
@@ -20,6 +21,8 @@ export interface WorldDesc {
   road_width: number;
 }
 export interface EnvironmentDesc {
+  /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
+  anim?: Animations;
   time: number;
   weather: 'clear' | 'cloudy' | 'rain' | 'snow' | 'fog';
   rain_intensity: number;
@@ -31,6 +34,8 @@ export interface EnvironmentDesc {
   reflections: boolean;
 }
 export interface VehicleDesc {
+  /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
+  anim?: Animations;
   name: string;
   generator: 'sedan' | 'suv' | 'truck';
   color: Vec3;
@@ -42,6 +47,8 @@ export interface VehicleDesc {
   headlights: boolean;
 }
 export interface ObjectDesc {
+  /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
+  anim?: Animations;
   name: string;
   shape: 'box' | 'sphere' | 'cylinder';
   position: Vec3;
@@ -52,6 +59,8 @@ export interface ObjectDesc {
   emissive: number;
 }
 export interface CameraDesc {
+  /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
+  anim?: Animations;
   lens: number;
   movement: (typeof MOVEMENTS)[number];
   target: string | null;
@@ -66,6 +75,8 @@ export interface CameraDesc {
   shutter: number;
 }
 export interface AudioDesc {
+  /** Keyframe tracks of this block, by property (see animate("prop") in PSL). */
+  anim?: Animations;
   rain: 'procedural' | 'off';
   traffic: 'procedural' | 'off';
   engine: 'procedural' | 'off';
@@ -86,6 +97,8 @@ export interface SceneDesc {
   objects: ObjectDesc[];
   cameras: CameraDesc[];
   audio: AudioDesc;
+  /** True if any block has keyframes (a fast path for static scenes). */
+  animated: boolean;
 }
 
 // ---- schema -------------------------------------------------------------------------------
@@ -251,7 +264,20 @@ export function compileBlocks(blocks: Block[], diags: Diagnostic[] = []): SceneD
     objects: kids('object').map((b) => ({ name: b.name!, ...readBlock(b, diags) }) as ObjectDesc),
     cameras: kids('camera').map((b) => readBlock(b, diags) as CameraDesc),
     audio: one('audio') as AudioDesc,
+    animated: false,
   };
+
+  // Keyframes: animate("prop") { ... } inside the blocks that may change over time.
+  const attach = (desc: { anim?: Animations }, b: Block | undefined) => {
+    const a = b && readAnimations(b, scene.duration, diags);
+    if (a) { desc.anim = a; scene.animated = true; }
+  };
+  attach(scene.environment, kids('environment')[0]);
+  attach(scene.audio, kids('audio')[0]);
+  kids('vehicle').forEach((b, i) => attach(scene.vehicles[i], b));
+  kids('object').forEach((b, i) => attach(scene.objects[i], b));
+  kids('camera').forEach((b, i) => attach(scene.cameras[i], b));
+  for (const w of kids('world')) for (const c of w.children) err(`unknown block '${c.kind}' in world (the world cannot be animated)`, c);
 
   const names = new Set<string>();
   for (const b of [...kids('vehicle'), ...kids('object')]) {
@@ -262,6 +288,9 @@ export function compileBlocks(blocks: Block[], diags: Diagnostic[] = []): SceneD
     const cam = scene.cameras[i];
     if (cam.end < 0) cam.end = scene.duration;
     if (cam.end <= cam.start) err('camera end must be after start', b);
+    for (const k of cam.anim?.target?.keys ?? []) {
+      if (!names.has(k.v as string)) err(`camera target '${k.v}' does not exist${suggest(k.v as string, [...names])}`, b);
+    }
     if (cam.target && !names.has(cam.target)) {
       err(`camera target '${cam.target}' does not exist${suggest(cam.target, [...names])}`, b.props.find((p) => p.key === 'target') ?? b);
       cam.target = null;
@@ -269,6 +298,71 @@ export function compileBlocks(blocks: Block[], diags: Diagnostic[] = []): SceneD
   });
   scene.cameras.sort((a, b) => a.start - b.start);
   return diags.some((d) => d.severity === 'error') ? null : scene;
+}
+
+/** Properties that may not be animated, per block kind. Blocks not listed cannot hold keyframes. */
+const NOT_ANIMATABLE: Record<string, string[]> = {
+  environment: [], audio: [], object: [],
+  camera: ['start', 'end'],
+  vehicle: ['generator', 'follow', 'start_offset'],
+};
+
+/** Keyframe time: seconds by default; units s, ms, min, or % of the film's duration. */
+function keyTime(v: { value: number; unit?: string }, duration: number): number | string {
+  const f: Record<string, number> = { s: 1, ms: 0.001, min: 60, '%': duration / 100 };
+  const k = v.unit === undefined ? 1 : f[v.unit];
+  if (k === undefined) return `keyframe time unit '${v.unit}' is not allowed (use s, ms, min or %)`;
+  if (v.value < 0) return 'keyframe time must not be negative';
+  return v.value * k;
+}
+
+function readAnimations(b: Block, duration: number, diags: Diagnostic[]): Animations | undefined {
+  const err = (message: string, at: { line: number; col: number }) => diags.push({ severity: 'error', message, line: at.line, col: at.col });
+  const warn = (message: string, at: { line: number; col: number }) => diags.push({ severity: 'warning', message, line: at.line, col: at.col });
+  const spec = SCHEMA[b.kind];
+  const excluded = NOT_ANIMATABLE[b.kind];
+  let anim: Animations | undefined;
+  for (const c of b.children) {
+    if (c.kind !== 'animate' || !excluded) {
+      err(`unknown block '${c.kind}' in ${b.kind}${excluded ? suggest(c.kind, ['animate']) : ''}`, c);
+      continue;
+    }
+    if (c.name === undefined) { err(`animate needs a property: animate("${Object.keys(spec.props)[0]}") { 0s: ... }`, c); continue; }
+    const sp = spec.props[c.name];
+    if (!sp) { err(`cannot animate '${c.name}': ${b.kind} has no such property${suggest(c.name, Object.keys(spec.props))}`, c); continue; }
+    if (excluded.includes(c.name)) { err(`'${c.name}' cannot be animated`, c); continue; }
+    const curveOf = (name: string, at: { line: number; col: number }): Curve | undefined => {
+      if ((CURVES as readonly string[]).includes(name)) return name as Curve;
+      err(`unknown curve '${name}' (use ${CURVES.join(', ')})${suggest(name, CURVES)}`, at);
+      return undefined;
+    };
+    let curve: Curve = 'smooth';
+    for (const p of c.props) {
+      if (p.key === 'remove') continue;
+      if (p.key !== 'curve') { err(`unknown property '${p.key}' in animate (only 'curve' and keyframes such as '10s: value')`, p); continue; }
+      const name = p.value.kind === 'ident' || p.value.kind === 'string' ? p.value.value : '';
+      curve = curveOf(name, p) ?? curve;
+    }
+    const byTime = new Map<number, Key>();
+    for (const k of c.keys ?? []) {
+      const t = keyTime(k.at, duration);
+      if (typeof t === 'string') { err(t, k); continue; }
+      if (t > duration + 1e-9) warn(`keyframe at ${+t.toFixed(3)} s is after the end of the film (${duration} s)`, k);
+      const v = convert({ key: c.name, value: k.value, line: k.line, col: k.col }, sp, diags);
+      if (v === undefined) continue;
+      if (byTime.has(t)) warn(`two keyframes at ${+t.toFixed(3)} s; the last one wins`, k);
+      byTime.set(t, { t, v, curve: k.curve ? curveOf(k.curve, k) : undefined });
+    }
+    if (!byTime.size) { err(`animate("${c.name}") needs at least one keyframe, e.g. 0s: value`, c); continue; }
+    const keys = [...byTime.values()].sort((x, y) => x.t - y.t);
+    const kind: Track['kind'] = sp.t === 'num' ? 'number' : sp.t === 'time' ? 'time' : sp.t === 'vec3' || sp.t === 'color' ? 'vector' : 'discrete';
+    // Time of day always runs forward: 23:30 -> 05:40 goes through midnight.
+    if (kind === 'time') for (let i = 1; i < keys.length; i++) while ((keys[i].v as number) < (keys[i - 1].v as number)) keys[i].v = (keys[i].v as number) + 24;
+    anim ??= {};
+    if (anim[c.name]) warn(`'${c.name}' is animated twice; the last animate wins`, c);
+    anim[c.name] = { prop: c.name, kind, curve, keys, ...(sp.t === 'num' ? { min: sp.min, max: sp.max } : {}) };
+  }
+  return anim;
 }
 
 function readBlock(b: Block, diags: Diagnostic[]): Record<string, any> {
@@ -362,7 +456,10 @@ function suggest(word: string, options: readonly string[]): string {
     const d = levenshtein(word, o);
     if (d < bestD) { bestD = d; best = o; }
   }
-  return best && bestD <= Math.max(2, word.length / 3) ? ` (did you mean '${best}'?)` : '';
+  if (best && bestD <= Math.max(2, word.length / 3)) return ` (did you mean '${best}'?)`;
+  // A shortened name ('rain' for 'rain_intensity'): suggest the property it starts or is part of.
+  const part = word.length >= 3 ? options.find((o) => o.startsWith(word)) ?? options.find((o) => o.includes(word)) : undefined;
+  return part ? ` (did you mean '${part}'?)` : '';
 }
 
 function levenshtein(a: string, b: string): number {

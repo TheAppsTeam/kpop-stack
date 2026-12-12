@@ -6,6 +6,7 @@ import type { Block } from './ast.ts';
  *   environment { weather: snow }                    -> sets one property
  *   vehicle("taxi") { color: yellow }                -> adds or edits a named block
  *   vehicle("hero_car") { remove: true }             -> deletes a block
+ *   environment { animate("time") { 30s: 03:00 } }  -> adds or replaces one keyframe
  *
  * Top-level patch blocks other than `scene` are applied inside the scene.
  */
@@ -29,6 +30,17 @@ function mergeInto(target: Block, patch: Block): void {
     const i = target.props.findIndex((t) => t.key === p.key);
     if (i >= 0) target.props[i] = structuredClone(p);
     else target.props.push(structuredClone(p));
+  }
+  // Keyframes merge by time: a key at an existing time replaces it, others are added.
+  if (patch.keys?.length) {
+    const keys = [...(target.keys ?? [])];
+    const at = (k: { at: { value: number; unit?: string } }) => `${k.at.value}${k.at.unit ?? 's'}`;
+    for (const k of patch.keys) {
+      const i = keys.findIndex((x) => at(x) === at(k));
+      if (i >= 0) keys[i] = structuredClone(k);
+      else keys.push(structuredClone(k));
+    }
+    target.keys = keys;
   }
   for (const c of patch.children) {
     const i = target.children.findIndex((t) => t.kind === c.kind && (t.name ?? '') === (c.name ?? ''));

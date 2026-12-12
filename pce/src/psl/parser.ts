@@ -5,7 +5,8 @@ import { lex, type Token } from './lexer.ts';
  * Grammar:
  *   document := block*
  *   block    := IDENT ( '(' (STRING|IDENT) ')' )? '{' item* '}'
- *   item     := IDENT ':' value | block            (',' and ';' are optional separators)
+ *   item     := IDENT ':' value | block | key      (',' and ';' are optional separators)
+ *   key      := NUMBER[unit] ':' value IDENT?       (keyframes, inside animate("prop") { })
  *   value    := NUMBER[unit] | STRING | IDENT | TIME | '[' value (',' value)* ']'
  */
 export function parse(src: string): { blocks: Block[]; diagnostics: Diagnostic[] } {
@@ -53,6 +54,18 @@ class Parser {
       if (this.isPunct(t, '}')) { this.next(); return b; }
       if (this.isPunct(t, ',') || this.isPunct(t, ';')) { this.next(); continue; }
       if (t.type === 'eof') throw new PSLError(`block '${b.kind}' is not closed with '}'`, b.line, b.col);
+      if (t.type === 'number' && this.isPunct(this.peek(1), ':')) {
+        this.next();
+        this.next();
+        const value = this.value();
+        const c = this.peek();
+        let curve: string | undefined;
+        // A trailing identifier is the segment's curve, unless it starts the next item.
+        if (c.type === 'ident' && !['(', '{', ':'].some((p) => this.isPunct(this.peek(1), p))) curve = this.next().text;
+        (b.keys ??= []).push({ at: { kind: 'number', value: t.num!, unit: t.unit }, value, curve, line: t.line, col: t.col });
+        continue;
+      }
+      if (t.type === 'time') throw new PSLError(`a keyframe time needs a unit, e.g. '10s:' (found '${t.text}')`, t.line, t.col);
       if (t.type !== 'ident') throw new PSLError(`unexpected '${t.text}'`, t.line, t.col);
       if (this.isPunct(this.peek(1), ':')) {
         this.next();

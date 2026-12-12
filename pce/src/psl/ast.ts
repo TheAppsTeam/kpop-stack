@@ -14,11 +14,21 @@ export interface Prop {
   col: number;
 }
 
+/** A keyframe inside animate("prop") { ... }: `10s: value curve?`. */
+export interface KeyItem {
+  at: Value & { kind: 'number' };
+  value: Value;
+  curve?: string;
+  line: number;
+  col: number;
+}
+
 export interface Block {
   kind: string;
   name?: string;
   props: Prop[];
   children: Block[];
+  keys?: KeyItem[];
   line: number;
   col: number;
 }

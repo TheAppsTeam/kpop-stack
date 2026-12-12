@@ -18,6 +18,7 @@ export function buildWorld(scene: SceneDesc): Obj[] {
   else scatterTrees(scene, out, half);
 
   for (const o of scene.objects) {
+    if (o.anim) continue; // animated objects are posed per frame by the timeline
     const m = MAT[o.material];
     out.push(obj(o.shape, o.position, o.size, o.color, m, o.emissive, (o.rotation * Math.PI) / 180));
   }

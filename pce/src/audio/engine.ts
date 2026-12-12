@@ -122,7 +122,8 @@ export class AudioEngine {
   }
 
   /** Schedule the sound for one frame state at context time `now` (default: right now). */
-  update(scene: SceneDesc, frame: FrameState, enabled: boolean, now = this.ctx.currentTime): void {
+  update(base: SceneDesc, frame: FrameState, enabled: boolean, now = this.ctx.currentTime): void {
+    const scene = frame.scene ?? base; // keyframed rain, wind or volume follow the timeline
     const c = this.ctx, a = scene.audio, env = scene.environment;
     const smooth = (p: AudioParam, v: number) => p.setTargetAtTime(v, now, 0.08);
     const set = (p: AudioParam, v: number) => p.setValueAtTime(v, now);

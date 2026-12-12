@@ -7,7 +7,7 @@ import { renderSoundtrack } from '../audio/engine.ts';
 import type { SceneDesc } from '../psl/compile.ts';
 import type { Style } from '../psl/compile.ts';
 import type { LodMode, Renderer } from '../render/renderer.ts';
-import { activeCamera, evaluate, shutterHalf } from '../timeline/evaluate.ts';
+import { activeCamera, activeCameraIndex, evaluate, sceneAt, shutterHalf } from '../timeline/evaluate.ts';
 import type { Obj } from '../world/object.ts';
 import { muxWebM, type Packet, type VideoCodec } from './webm.ts';
 
@@ -55,11 +55,11 @@ export function keyframes(scene: SceneDesc, fps: number, frames: number): Set<nu
  * are pulled back to t, so a cut never ghosts.
  */
 export function subframeTimes(scene: SceneDesc, t: number, fps: number, count: number): number[] {
-  const cam = activeCamera(scene, t);
-  const half = shutterHalf(cam, fps);
+  const shot = activeCameraIndex(scene, t);
+  const half = shutterHalf(activeCamera(sceneAt(scene, t), t), fps);
   return Array.from({ length: count }, (_, k) => {
     const tk = t - half + ((k + 0.5) / count) * 2 * half;
-    return tk < 0 || tk > scene.duration || activeCamera(scene, tk) !== cam ? t : tk;
+    return tk < 0 || tk > scene.duration || activeCameraIndex(scene, tk) !== shot ? t : tk;
   });
 }
 
@@ -151,7 +151,7 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, statics: 
       if (encError) throw encError;
       const t = i / fps;
       const size = { width, height };
-      if (activeCamera(scene, t).motion_blur) {
+      if (activeCamera(sceneAt(scene, t), t).motion_blur) {
         // True motion blur: average sub-frames across the shutter (moving cars, rain and
         // camera alike); each sub-frame also gets screen-space blur over its own slice.
         const times = subframeTimes(scene, t, fps, opts.motionSamples ?? 8);

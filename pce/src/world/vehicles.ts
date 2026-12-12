@@ -2,6 +2,7 @@
 import type { Vec3 } from '../core/math.ts';
 import type { VehicleDesc } from '../psl/compile.ts';
 import { MAT, obj, type LightDesc, type Obj } from './object.ts';
+import { integrate } from '../timeline/animate.ts';
 
 type Part = [Obj['mesh'], Vec3, Vec3, Vec3 | 'body' | 'glass', number?, number?, LightDesc?];
 
@@ -54,7 +55,9 @@ export function poseVehicle(v: VehicleDesc, at: Vec3, heading: number): Obj[] {
 /** Vehicles drive along the main road (+Z) and wrap around at the end of the world. */
 export function vehiclePosition(v: VehicleDesc, area: number, t: number): Vec3 {
   const half = area / 2;
-  const travelled = v.start_offset + (v.speed / 3.6) * t;
+  // With a speed curve, the distance is its exact integral: the car never jumps.
+  const metres = v.anim?.speed ? integrate(v.anim.speed, t) / 3.6 : (v.speed / 3.6) * t;
+  const travelled = v.start_offset + metres;
   const z = ((((travelled + half * 0.9) % area) + area) % area) - half;
   return [v.lane, 0, z];
 }

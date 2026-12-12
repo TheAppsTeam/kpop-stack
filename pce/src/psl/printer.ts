@@ -15,6 +15,7 @@ export function printBlock(b: Block, indent = 0): string {
   const head = `${pad}${b.kind}${b.name !== undefined ? `(${JSON.stringify(b.name)})` : ''} {`;
   const lines = [head];
   for (const p of b.props) lines.push(`${pad}    ${p.key}: ${printValue(p.value)}`);
+  for (const k of b.keys ?? []) lines.push(`${pad}    ${printValue(k.at)}: ${printValue(k.value)}${k.curve ? ' ' + k.curve : ''}`);
   for (const c of b.children) lines.push(printBlock(c, indent + 1));
   lines.push(`${pad}}`);
   return lines.join('\n');

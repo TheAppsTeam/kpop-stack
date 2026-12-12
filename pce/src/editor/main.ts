@@ -8,6 +8,7 @@ import { applyPatch } from '../psl/merge.ts';
 import { parse } from '../psl/parser.ts';
 import { printDocument } from '../psl/printer.ts';
 import { Renderer, type LodMode } from '../render/renderer.ts';
+import type { Animations } from '../timeline/animate.ts';
 import { evaluate, shutterHalf } from '../timeline/evaluate.ts';
 import { buildWorld } from '../world/generate.ts';
 import type { Obj } from '../world/object.ts';
@@ -149,7 +150,7 @@ function drawTracks() {
   const tracks = $('tracks');
   tracks.querySelectorAll('.track').forEach((e) => e.remove());
   const D = scene.duration;
-  const track = (segs: { from: number; to: number; label: string; color: string }[]) => {
+  const track = (segs: { from: number; to: number; label: string; color: string; text?: string }[]) => {
     const el = document.createElement('div');
     el.className = 'track';
     for (const s of segs) {
@@ -158,6 +159,7 @@ function drawTracks() {
       seg.style.left = `${(s.from / D) * 100}%`;
       seg.style.width = `${(Math.max(0, Math.min(s.to, D) - s.from) / D) * 100}%`;
       seg.style.background = s.color;
+      if (s.text) { seg.style.color = s.text; seg.style.paddingLeft = '10px'; }
       seg.textContent = s.label;
       el.append(seg);
     }
@@ -168,6 +170,28 @@ function drawTracks() {
   const e = scene.environment;
   track([{ from: 0, to: D, label: `environment · ${e.weather} · ${String(Math.floor(e.time)).padStart(2, '0')}:${String(Math.round((e.time % 1) * 60)).padStart(2, '0')}`, color: '#9fd18b' }]);
   for (const v of scene.vehicles) track([{ from: 0, to: D, label: `${v.name} · ${v.generator} · ${v.speed} km/h`, color: '#f2c14e' }]);
+  // Keyframed properties: one row each, a diamond per key (click to jump there).
+  const anims: [string, Animations | undefined][] = [
+    ['environment', scene.environment.anim], ['audio', scene.audio.anim],
+    ...scene.vehicles.map((v) => [v.name, v.anim] as [string, Animations | undefined]),
+    ...scene.objects.map((o) => [o.name, o.anim] as [string, Animations | undefined]),
+    ...scene.cameras.map((c, i) => [`camera ${i + 1}`, c.anim] as [string, Animations | undefined]),
+  ];
+  for (const [owner, anim] of anims) {
+    for (const tr of Object.values(anim ?? {})) {
+      track([{ from: 0, to: D, label: `${owner}.${tr.prop} · ${tr.keys.length} keys · ${tr.curve}`, color: 'rgba(200,140,255,0.22)', text: '#d9c8ef' }]);
+      const row = tracks.querySelectorAll('.track');
+      const el = row[row.length - 1] as HTMLElement;
+      for (const k of tr.keys) {
+        const d = document.createElement('div');
+        d.className = 'key';
+        d.style.left = `${(Math.min(k.t, D) / D) * 100}%`;
+        d.title = `${k.t.toFixed(2)} s${k.curve ? ' · ' + k.curve : ''}`;
+        d.onclick = () => { t = k.t; };
+        el.append(d);
+      }
+    }
+  }
   if (!tracks.querySelector('#playhead')) {
     const ph = document.createElement('div');
     ph.id = 'playhead';

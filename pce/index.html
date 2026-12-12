@@ -8,7 +8,7 @@
   :root { --bg:#0d0f14; --panel:#151821; --line:#252a36; --text:#d7dbe4; --dim:#7d8597; --accent:#6aa8ff; --err:#ff6b6b; --warn:#f2c14e; }
   * { box-sizing: border-box; }
   html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, sans-serif; }
-  body { display:grid; grid-template-rows:40px 1fr 96px; grid-template-columns:380px 1fr 240px; height:100vh; }
+  body { display:grid; grid-template-rows:40px 1fr auto; grid-template-columns:380px 1fr 240px; height:100vh; }
   header { grid-column:1/4; display:flex; align-items:center; gap:14px; padding:0 14px; border-bottom:1px solid var(--line); }
   header b { letter-spacing:.04em; }
   header .dim, .dim { color:var(--dim); }
@@ -32,11 +32,13 @@
   canvas { width:100%; height:100%; display:block; }
   #hud { position:absolute; left:10px; top:10px; font:11px ui-monospace, monospace; background:#000a; padding:6px 8px; border-radius:6px; white-space:pre; pointer-events:none; }
   #fatal { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:40px; color:var(--dim); }
-  footer { grid-column:1/4; border-top:1px solid var(--line); display:grid; grid-template-columns:auto 1fr; gap:12px; padding:10px 14px; align-items:center; background:var(--panel); }
+  footer { grid-column:1/4; min-height:96px; max-height:240px; overflow-y:auto; border-top:1px solid var(--line); display:grid; grid-template-columns:auto 1fr; gap:12px; padding:10px 14px; align-items:center; background:var(--panel); }
   .transport { display:flex; flex-direction:column; gap:6px; align-items:center; min-width:120px; }
   #time { font:12px ui-monospace, monospace; }
   .tracks { position:relative; display:flex; flex-direction:column; gap:4px; }
   .track { position:relative; height:16px; background:#0b0d12; border-radius:4px; }
+  .track .key { position:absolute; top:50%; width:9px; height:9px; margin:-4.5px 0 0 -4.5px; background:#e8a0ff; transform:rotate(45deg); cursor:pointer; border:1px solid #0b0d12; z-index:1; }
+  .track .key:hover { background:#fff; }
   .track .seg { position:absolute; top:1px; bottom:1px; border-radius:3px; font-size:10px; padding:0 4px; overflow:hidden; white-space:nowrap; color:#0b0d12; }
   #playhead { position:absolute; top:-4px; bottom:-4px; width:2px; background:#fff; pointer-events:none; }
   #scrub { width:100%; margin:0; }
