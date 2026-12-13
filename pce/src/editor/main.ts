@@ -1,6 +1,8 @@
 // PCE Studio: PSL editor + live WebGPU preview + timeline + procedural audio + export.
-import { AudioEngine } from '../audio/engine.ts';
+import { AudioEngine, renderSoundtrack } from '../audio/engine.ts';
+import { encodeWAV } from '../audio/wav.ts';
 import { exportFilm, type Container } from '../export/film.ts';
+import { fileStem, filmSnippet, pageHTML } from '../openfilm/html.ts';
 import { setupAIPanel } from './ai-panel.ts';
 import type { Block, Diagnostic } from '../psl/ast.ts';
 import { compile, compileBlocks, STYLES, type SceneDesc, type Style } from '../psl/compile.ts';
@@ -265,6 +267,44 @@ exportBtn.onclick = async () => {
     exportBtn.disabled = false;
     cancel.disabled = true;
     bar.hidden = true;
+  }
+};
+
+// OpenFilm clip: the scene as an OpenFilm page (one self-contained HTML file) plus its sound
+// as WAV, to cut into a film in OpenFilm with titles, music and voice-over.
+function download(name: string, blob: Blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
+$<HTMLButtonElement>('ofExport').onclick = async () => {
+  const status = $('exStatus');
+  const r = compile(code.value);
+  if (!r.scene || r.diagnostics.some((d) => d.severity === 'error')) {
+    status.textContent = 'OpenFilm: сначала исправьте ошибки в сцене';
+    return;
+  }
+  const btn = $<HTMLButtonElement>('ofExport');
+  btn.disabled = true;
+  try {
+    const res = await fetch(new URL('dist/openfilm.js', location.href));
+    if (!res.ok) throw new Error('нет dist/openfilm.js: выполните npm run build');
+    const stem = fileStem(r.scene.name);
+    download(`${stem}.html`, new Blob([pageHTML({ psl: code.value, script: await res.text(), title: r.scene.name || stem })], { type: 'text/html' }));
+    const withSound = $<HTMLInputElement>('exAudio').checked;
+    if (withSound) {
+      status.textContent = 'OpenFilm: рендер звука…';
+      const buf = await renderSoundtrack(r.scene, 48000, 2);
+      download(`${stem}.wav`, new Blob([encodeWAV(buf) as Uint8Array<ArrayBuffer>], { type: 'audio/wav' }));
+    }
+    status.textContent = `OpenFilm: ${stem}.html${withSound ? ` + ${stem}.wav` : ''}. Положите в папку проекта и добавьте в film.html:\n${filmSnippet(stem, 0, withSound)}`;
+  } catch (e) {
+    status.textContent = `OpenFilm: ошибка: ${(e as Error).message}`;
+  } finally {
+    btn.disabled = false;
   }
 };
 

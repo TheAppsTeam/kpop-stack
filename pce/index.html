@@ -51,6 +51,8 @@
   .ailog .you { background:#1f2a40; align-self:flex-end; }
   .ailog .ai { border-left:3px solid var(--accent); }
   .ailog .warn { color:var(--warn); } .ailog .err { color:var(--err); } .ailog .dim { color:var(--dim); }
+  .ailog .sheet img { display:block; width:100%; border-radius:4px; margin-bottom:4px; cursor:zoom-in; }
+  .ailog .sheet details { color:var(--dim); } .ailog .sheet summary { cursor:pointer; }
   #ask { height:64px; font-family:inherit; }
   details summary { cursor:pointer; color:var(--dim); font-size:12px; }
   details label { display:block; font-size:12px; color:var(--dim); margin-top:6px; }
@@ -72,6 +74,7 @@
   <textarea id="ask" spellcheck="false" placeholder="Опишите сцену или изменение. Ctrl+Enter — отправить.&#10;Например: «рассвет, туман, грузовик едет по пустому городу, камера облетает его»"></textarea>
   <div class="row"><button id="askBtn" class="primary">Generate</button><button id="cancelBtn" disabled>Cancel</button></div>
   <label class="note"><input type="checkbox" id="freshScene"> новая сцена вместо правки текущей</label>
+  <label class="note" title="После готовой сцены движок рендерит контактный лист кадров и проверяет, видит ли камера цель. Модель смотрит на кадры и либо принимает сцену, либо исправляет её (ещё один запрос к модели)."><input type="checkbox" id="aiReview" checked> проверять кадры</label>
   <div id="aiLog" class="ailog"></div>
   <details id="aiSettings">
     <summary>Model settings</summary>
@@ -132,6 +135,7 @@ camera { movement: orbit }</textarea>
   <div class="row"><button id="export" class="primary">Render film</button><button id="exCancel" disabled>Cancel</button></div>
   <progress id="exProgress" max="1" value="0" hidden></progress>
   <div id="exStatus" class="stat" style="white-space:pre-wrap"></div>
+  <button id="ofExport" title="Страница OpenFilm: сцена как клип для монтажа в OpenFilm (титры, музыка, озвучка). Плюс звук сцены в WAV.">OpenFilm clip</button>
   <h3>Stats</h3>
   <div id="stats" class="stat"></div>
 </aside>

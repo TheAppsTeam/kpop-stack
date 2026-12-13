@@ -5,8 +5,10 @@
   "description": "Procedural Cinematic Engine: native WebGPU engine for AI-generated procedural 3D video",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/editor/main.ts --bundle --splitting --minify --format=esm --target=es2022 --outdir=dist",
-    "dev": "esbuild src/editor/main.ts --bundle --splitting --format=esm --target=es2022 --outdir=dist --servedir=. --serve=8000",
+    "build": "esbuild src/editor/main.ts --bundle --splitting --minify --format=esm --target=es2022 --outdir=dist && npm run build:page",
+    "build:page": "esbuild src/openfilm/main.ts --bundle --minify --format=esm --target=es2022 --outfile=dist/openfilm.js",
+    "dev": "npm run build:page && esbuild src/editor/main.ts --bundle --splitting --format=esm --target=es2022 --outdir=dist --servedir=. --serve=8000",
+    "page": "node scripts/openfilm-page.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\""
   },

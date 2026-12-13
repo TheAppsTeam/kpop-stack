@@ -8,8 +8,8 @@ import { renderSoundtrack } from '../audio/engine.ts';
 import type { SceneDesc } from '../psl/compile.ts';
 import type { Style } from '../psl/compile.ts';
 import type { LodMode, Renderer } from '../render/renderer.ts';
-import { activeCamera, activeCameraIndex, evaluate, sceneAt, shutterHalf } from '../timeline/evaluate.ts';
-import { streamChunks, type World } from '../world/generate.ts';
+import type { World } from '../world/generate.ts';
+import { renderFilmFrame, subframeTimes } from './frame.ts';
 import { avcCodec, muxMP4 } from './mp4.ts';
 import { muxWebM, type Packet, type VideoCodec } from './webm.ts';
 
@@ -59,19 +59,7 @@ export function keyframes(scene: SceneDesc, fps: number, frames: number): Set<nu
   return k;
 }
 
-/**
- * Sub-frame times for true motion blur: `count` instants spread evenly over the shutter
- * window around t. Instants that would fall into another camera shot (or outside the film)
- * are pulled back to t, so a cut never ghosts.
- */
-export function subframeTimes(scene: SceneDesc, t: number, fps: number, count: number): number[] {
-  const shot = activeCameraIndex(scene, t);
-  const half = shutterHalf(activeCamera(sceneAt(scene, t), t), fps);
-  return Array.from({ length: count }, (_, k) => {
-    const tk = t - half + ((k + 0.5) / count) * 2 * half;
-    return tk < 0 || tk > scene.duration || activeCameraIndex(scene, tk) !== shot ? t : tk;
-  });
-}
+export { subframeTimes };
 
 const evenDown = (n: number) => Math.max(2, n & ~1);
 
@@ -167,25 +155,7 @@ export async function exportFilm(renderer: Renderer, scene: SceneDesc, world: Wo
     for (let i = 0; i < frames; i++) {
       check();
       if (encError) throw encError;
-      const t = i / fps;
-      const size = { width, height };
-      if (activeCamera(sceneAt(scene, t), t).motion_blur) {
-        // True motion blur: average sub-frames across the shutter (moving cars, rain and
-        // camera alike); each sub-frame also gets screen-space blur over its own slice.
-        const times = subframeTimes(scene, t, fps, opts.motionSamples ?? 8);
-        times.forEach((tk, index) => {
-          const st = evaluate(scene, tk);
-          const slice = shutterHalf(st.camera, fps) / times.length;
-          renderer.render(st, world, opts.style, opts.lodMode, {
-            size, accumulate: { index, count: times.length }, shutterFrom: evaluate(scene, Math.max(0, tk - slice)).camera,
-            chunks: streamChunks(world, st, opts.lodMode, Infinity).chunks,
-          });
-        });
-      } else {
-        // Every chunk the frame needs is generated before it is rendered: no pop-in in a film.
-        const st = evaluate(scene, t);
-        renderer.render(st, world, opts.style, opts.lodMode, { size, chunks: streamChunks(world, st, opts.lodMode, Infinity).chunks });
-      }
+      renderFilmFrame(renderer, scene, world, i / fps, { width, height, fps, style: opts.style, lodMode: opts.lodMode, motionSamples: opts.motionSamples });
       const px = await renderer.readPixels();
       const frame = new VideoFrame(px.data, {
         format: 'RGBA', codedWidth: width, codedHeight: height,

@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PCE · OpenFilm page</title>
+<style>html, body { margin: 0; height: 100%; background: #000; overflow: hidden; } #pce { display: block; width: 100vw; height: 100vh; }</style>
+</head>
+<body>
+<!-- An OpenFilm page that loads its scene from ?scene=, e.g. openfilm.html?scene=examples/mountain-lake.psl
+     (after npm run build). For a project, make a self-contained page instead: npm run page -- scene.psl -->
+<canvas id="pce"></canvas>
+<script type="module" src="dist/openfilm.js"></script>
+</body>
+</html>

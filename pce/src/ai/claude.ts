@@ -38,7 +38,12 @@ export class ClaudeModel implements SceneModel {
           fallbacks: 'default',
           // The system prompt is long and identical on every call: cache it.
           system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-          messages: turns.map((t) => ({ role: t.role, content: t.content })),
+          messages: turns.map((t) => ({
+            role: t.role,
+            content: typeof t.content === 'string' ? t.content : t.content.map((p) => p.type === 'text'
+              ? { type: 'text' as const, text: p.text }
+              : { type: 'image' as const, source: { type: 'base64' as const, media_type: p.mediaType, data: p.data } }),
+          })),
         },
         { signal: opts.signal },
       );
