@@ -22,6 +22,8 @@ import { emptySplats, fitLayer } from '../src/video2pce/splats.ts';
 import { CLIP_STYLES, renderStyled, STYLES } from '../src/video2pce/styles.ts';
 import { SYNTH_TRUTH, syntheticAudio, syntheticFrame } from '../src/video2pce/synthetic.ts';
 import { duplicate, joinNext, locate, move, remove, setEdits, setSpeed, splitAt, trim } from '../src/video2pce/timeline.ts';
+import { clipKeyframes, edlSoundtrack } from '../src/video2pce/export.ts';
+import { STYLE_RU } from '../src/video2pce/studio/ru.ts';
 
 const frame = (t: number, w: number, h: number): Img => fromRGBA(syntheticFrame(t, w, h), w, h);
 
@@ -257,7 +259,8 @@ test('timeline edits keep every frame mapped to the same source time', () => {
   assert.equal(remove(remove(remove(p, 0)!, 0)!, 0), null, 'the last clip stays');
   const dup = duplicate(p, 0);
   assert.equal(dup.clips.length, 4);
-  assert.notEqual(dup.clips[1].id, dup.clips[0].id);
+  assert.deepEqual(dup.clips.map((c) => c.id), ['c1', 'c4', 'c2', 'c3'], 'new clips get the next free name');
+  assert.deepEqual(splitAt(dup, 0.5)!.clips.map((c) => c.id), ['c1', 'c5', 'c4', 'c2', 'c3']);
   assert.equal(p.clips.length, 3, 'edits return new programs');
   assert.equal(split.shots, p.shots, 'shots are shared, not copied');
 });
@@ -392,4 +395,32 @@ test('every clip style renders a finite frame from the program alone', () => {
     assert.ok(Number.isFinite(lo) && Number.isFinite(hi) && lo >= 0 && hi <= 1, `${s.id}: ${lo}..${hi}`);
     assert.ok(hi - lo > 0.05, `${s.id} draws something`);
   }
+});
+
+// ---------------------------------------------------------------- export and the studio's names
+
+test('the soundtrack follows the edit: ranges, speed and fades at cuts', () => {
+  const sr = 1000;
+  // A ramp: the source sample at time s has the value s.
+  const ramp = Float32Array.from({ length: 6 * sr }, (_, i) => i / sr);
+  let p = program();
+  p = setSpeed(p, 1, 2);
+  p = move(p, 2, 0);
+  const [out] = edlSoundtrack(p, { sampleRate: sr, channels: [ramp] }, sr, 1);
+  assert.equal(out.length, Math.round(programDuration(p) * sr));
+  // c3 (source 4..6 s) plays first, then c1 (0..2 s), then c2 at double speed (2..4 s in 1 s).
+  assert.ok(Math.abs(out[1000] - 5) < 1e-3, `${out[1000]}`);
+  assert.ok(Math.abs(out[3000] - 1) < 1e-3, `${out[3000]}`);
+  assert.ok(Math.abs(out[4500] - 3) < 1e-2, `${out[4500]}`);
+  assert.equal(out[2000], 0, 'a cut starts from silence (fade in)');
+  // Two parts of one continuous take join without a fade.
+  const q = splitAt(program(), 1)!;
+  const [o2] = edlSoundtrack(q, { sampleRate: sr, channels: [ramp] }, sr, 1);
+  assert.ok(Math.abs(o2[1000] - 1) < 1e-3, `${o2[1000]}`);
+  assert.deepEqual([...clipKeyframes(p, 10, 50)].sort((a, b) => a - b), [0, 20, 40]);
+});
+
+test('every style has a Russian name and description in the studio', () => {
+  assert.deepEqual(Object.keys(STYLE_RU).sort(), STYLES.map((s) => s.id).sort());
+  for (const [id, [name, summary]] of Object.entries(STYLE_RU)) assert.ok(name && summary.endsWith('.'), id);
 });

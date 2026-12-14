@@ -27,7 +27,7 @@ export function fromRGBA(rgba: ArrayLike<number>, w: number, h: number): Img {
 }
 
 /** 3-channel (or 1-channel) float image → RGBA bytes. */
-export function toRGBA(im: Img, out = new Uint8ClampedArray(im.w * im.h * 4)): Uint8ClampedArray {
+export function toRGBA(im: Img, out: Uint8ClampedArray<ArrayBuffer> = new Uint8ClampedArray(im.w * im.h * 4)): Uint8ClampedArray<ArrayBuffer> {
   const d = im.data;
   for (let i = 0, n = im.w * im.h; i < n; i++) {
     if (im.c === 1) {

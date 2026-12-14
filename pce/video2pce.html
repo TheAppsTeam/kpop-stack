@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video2PCE Studio</title>
+<style>
+  :root { --bg:#0d0f14; --panel:#151821; --line:#252a36; --text:#d7dbe4; --dim:#7d8597; --accent:#6aa8ff; --ok:#5fd38d; --err:#ff6b6b; --warn:#f2c14e; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, sans-serif; }
+  body { display:grid; grid-template-rows:44px minmax(0,1fr) auto; grid-template-columns:minmax(0,1fr) 380px; height:100vh; }
+  header { grid-column:1/3; display:flex; align-items:center; gap:10px; padding:0 12px; border-bottom:1px solid var(--line); min-width:0; }
+  header b { letter-spacing:.04em; white-space:nowrap; }
+  .dim { color:var(--dim); }
+  #fileName { max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #status { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; text-align:right; }
+  button, select, input[type=number], input[type=text] { background:#1f2430; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font:inherit; }
+  button { cursor:pointer; white-space:nowrap; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); color:#0b0d12; border-color:var(--accent); font-weight:600; }
+  input[type=number] { width:76px; }
+  input[type=range] { width:100%; }
+  label.file { display:inline-flex; }
+  label.file input { display:none; }
+  progress { width:140px; }
+  main { display:flex; flex-direction:column; min-height:0; min-width:0; }
+  .panes { flex:1; display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:8px; min-height:0; }
+  .pane { position:relative; background:#000; border-radius:6px; overflow:hidden; display:flex; align-items:center; justify-content:center; min-height:0; }
+  .pane > video, .pane > canvas { max-width:100%; max-height:100%; width:100%; height:100%; object-fit:contain; display:block; }
+  .pane .tag { position:absolute; left:8px; top:6px; font-size:11px; color:var(--dim); background:#000a; padding:2px 6px; border-radius:4px; pointer-events:none; }
+  .pane .empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:24px; color:var(--dim); pointer-events:none; }
+  #wipeBar { position:absolute; top:0; bottom:0; width:2px; background:#fff8; pointer-events:none; display:none; }
+  .transport { display:flex; align-items:center; gap:8px; padding:0 8px 8px; }
+  .transport select { width:auto; }
+  #time { font:12px ui-monospace, monospace; min-width:110px; }
+  #scrub { flex:1; }
+  footer { grid-column:1/3; border-top:1px solid var(--line); background:var(--panel); padding:8px 10px; display:flex; flex-direction:column; gap:6px; }
+  .tools { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  #strip { position:relative; display:flex; gap:3px; height:86px; overflow-x:auto; overflow-y:hidden; user-select:none; }
+  .clip { position:relative; flex:0 0 auto; min-width:56px; background:#0b0d12; border:1px solid var(--line); border-radius:6px; overflow:hidden; cursor:pointer; display:flex; flex-direction:column; }
+  .clip.sel { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) inset; }
+  .clip.over { border-color:var(--warn); }
+  .clip canvas { width:100%; height:50px; object-fit:cover; display:block; background:#000; }
+  .clip .meta { font-size:10px; padding:2px 5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dim); }
+  .clip .meta b { color:var(--text); font-weight:600; }
+  .clip .badge { position:absolute; right:3px; top:3px; font:10px ui-monospace, monospace; background:#000b; padding:0 4px; border-radius:3px; }
+  #playhead { position:absolute; top:0; bottom:0; width:2px; background:#fff; pointer-events:none; z-index:2; }
+  aside { border-left:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; min-height:0; }
+  .tabs { display:flex; border-bottom:1px solid var(--line); }
+  .tabs button { flex:1; border:none; border-radius:0; background:transparent; padding:9px 4px; color:var(--dim); border-bottom:2px solid transparent; }
+  .tabs button.on { color:var(--text); border-bottom-color:var(--accent); }
+  .tab { display:none; overflow:auto; padding:10px; flex:1; flex-direction:column; gap:8px; }
+  .tab.on { display:flex; }
+  .tab > * { flex-shrink:0; }
+  h3 { margin:6px 0 0; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); font-weight:600; }
+  .field { display:grid; grid-template-columns:96px 1fr auto; gap:6px; align-items:center; font-size:12px; }
+  .field > span:first-child { color:var(--dim); }
+  .field output { font:11px ui-monospace, monospace; min-width:42px; text-align:right; color:var(--dim); }
+  .row { display:flex; gap:6px; flex-wrap:wrap; }
+  .row > button { flex:1; }
+  textarea { width:100%; background:#0b0d12; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:12px/1.5 ui-monospace, Menlo, monospace; resize:vertical; tab-size:4; }
+  #code { min-height:320px; }
+  #patch { height:80px; }
+  ul.diags { margin:0; padding:0; list-style:none; font-size:12px; }
+  ul.diags li { padding:3px 6px; border-radius:4px; cursor:pointer; }
+  ul.diags li:hover { background:#1f2430; }
+  .error { color:var(--err); } .warning { color:var(--warn); }
+  .card { background:#0b0d12; border:1px solid var(--line); border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:6px; }
+  .card .head { display:flex; justify-content:space-between; gap:6px; align-items:baseline; cursor:pointer; }
+  .finding { display:grid; grid-template-columns:18px 1fr; gap:6px; font-size:12px; }
+  .finding .st { font-weight:700; text-align:center; }
+  .finding .st.ok { color:var(--ok); } .finding .st.warn { color:var(--warn); } .finding .st.fail { color:var(--err); } .finding .st.na { color:var(--dim); }
+  .finding .msg { color:var(--dim); }
+  .finding button { justify-self:start; margin-top:3px; padding:3px 8px; font-size:12px; }
+  .score { font-size:28px; font-weight:700; }
+  .swatches { display:flex; gap:3px; }
+  .swatches span { flex:1; height:18px; border-radius:3px; }
+  .stat { font:11px ui-monospace, monospace; white-space:pre-wrap; color:var(--dim); }
+  .track { display:flex; flex-direction:column; gap:4px; }
+  .track .name { display:flex; gap:6px; align-items:center; }
+  .track .dot { width:12px; height:12px; border-radius:50%; flex:0 0 auto; }
+  .vault { display:flex; flex-direction:column; gap:6px; }
+  .vault .item { display:grid; grid-template-columns:72px 1fr auto; gap:8px; align-items:center; background:#0b0d12; border:1px solid var(--line); border-radius:6px; padding:5px; }
+  .vault img { width:72px; height:40px; object-fit:cover; border-radius:3px; background:#000; }
+  .note { font-size:11px; color:var(--dim); }
+  .mono { font-family:ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <b>Video2PCE</b>
+  <span id="fileName" class="dim">видео не открыто</span>
+  <label class="file"><input type="file" id="openFile" accept="video/*"><button id="openBtn" type="button">Открыть видео</button></label>
+  <button id="demoBtn" title="Синтетический ролик с известными склейками, камерой и объектами: на нём видно, что восстанавливает компилятор">Демо</button>
+  <select id="preset" title="Сколько времени тратить на компиляцию">
+    <option value="draft">Черновик</option>
+    <option value="standard" selected>Стандарт</option>
+    <option value="quality">Качество</option>
+  </select>
+  <button id="compileBtn" class="primary" disabled>Компилировать</button>
+  <button id="cancelBtn" disabled>Отмена</button>
+  <progress id="progress" max="1" value="0" hidden></progress>
+  <span id="status" class="dim"></span>
+</header>
+
+<main>
+  <div class="panes">
+    <div class="pane" id="srcPane">
+      <video id="srcVideo" playsinline muted></video>
+      <span class="tag">Исходник</span>
+      <div class="empty" id="srcEmpty">Откройте видео или нажмите «Демо».<br>Файл не покидает браузер.</div>
+    </div>
+    <div class="pane" id="progPane">
+      <canvas id="progCanvas"></canvas>
+      <div id="wipeBar"></div>
+      <span class="tag" id="progTag">Программа</span>
+      <div class="empty" id="progEmpty">Здесь будет программа: кадр рисуется только из кода, без пикселей исходника.</div>
+    </div>
+  </div>
+  <div class="transport">
+    <button id="playBtn" disabled title="Пробел">▶</button>
+    <span id="time">0.00 / 0.00 с</span>
+    <input type="range" id="scrub" min="0" max="1" step="0.001" value="0" disabled>
+    <select id="viewSel" title="Слои программы">
+      <option value="final">Итог</option>
+      <option value="bg">Фон (без объектов)</option>
+      <option value="fg">Объекты</option>
+    </select>
+    <select id="compareSel" title="Сравнение с исходником">
+      <option value="side">Рядом</option>
+      <option value="wipe">Шторка</option>
+      <option value="diff">Разница ×4</option>
+    </select>
+    <label class="note"><input type="checkbox" id="soundChk"> звук</label>
+  </div>
+</main>
+
+<aside>
+  <div class="tabs" id="tabs">
+    <button data-tab="clip" class="on">Клип</button>
+    <button data-tab="objects">Объекты</button>
+    <button data-tab="audit">Монтаж</button>
+    <button data-tab="code">Код</button>
+    <button data-tab="shot">План</button>
+    <button data-tab="file">Файл</button>
+  </div>
+
+  <section class="tab on" id="tab-clip">
+    <div class="note" id="clipTitle">Нет программы.</div>
+    <h3>Стиль</h3>
+    <select id="styleSel"></select>
+    <div class="note" id="styleNote"></div>
+    <h3>Камера и кадр</h3>
+    <label class="field"><span>Камера</span><select id="cameraSel">
+      <option value="source">как в исходнике</option>
+      <option value="smooth">плавная</option>
+      <option value="locked">неподвижная</option>
+    </select><output></output></label>
+    <label class="field"><span>Наезд, начало</span><input type="range" id="zoom" min="0.5" max="3" step="0.01"><output id="zoomOut"></output></label>
+    <label class="field"><span>Наезд, конец</span><input type="range" id="zoomEnd" min="0.5" max="3" step="0.01"><output id="zoomEndOut"></output></label>
+    <label class="field"><span>Сдвиг X</span><input type="range" id="panX" min="-0.6" max="0.6" step="0.005"><output id="panXOut"></output></label>
+    <label class="field"><span>Сдвиг Y</span><input type="range" id="panY" min="-0.4" max="0.4" step="0.005"><output id="panYOut"></output></label>
+    <label class="field"><span>Отразить</span><input type="checkbox" id="flipX"><output></output></label>
+    <h3>Цвет</h3>
+    <label class="field"><span>Экспозиция</span><input type="range" id="exposure" min="-2" max="2" step="0.05"><output id="exposureOut"></output></label>
+    <label class="field"><span>Тон R</span><input type="range" id="tintR" min="0.5" max="1.5" step="0.01"><output id="tintROut"></output></label>
+    <label class="field"><span>Тон G</span><input type="range" id="tintG" min="0.5" max="1.5" step="0.01"><output id="tintGOut"></output></label>
+    <label class="field"><span>Тон B</span><input type="range" id="tintB" min="0.5" max="1.5" step="0.01"><output id="tintBOut"></output></label>
+    <h3>Титр</h3>
+    <input type="text" id="caption" placeholder="Текст титра (необязательно)" maxlength="500">
+    <h3>Время</h3>
+    <label class="field"><span>Скорость</span><input type="range" id="speed" min="-2" max="2" step="0.05"><output id="speedOut"></output></label>
+    <label class="field"><span>Вход, с</span><input type="number" id="inT" step="0.01"><output id="inRange"></output></label>
+    <label class="field"><span>Выход, с</span><input type="number" id="outT" step="0.01"><output id="outRange"></output></label>
+    <div class="row"><button id="splitBtn" title="S">Разрезать</button><button id="joinBtn">Склеить</button><button id="dupBtn">Дубль</button><button id="delBtn" title="Delete">Удалить</button></div>
+    <div class="row"><button id="leftBtn">← Раньше</button><button id="rightBtn">Позже →</button><button id="resetBtn">Сбросить правки</button></div>
+  </section>
+
+  <section class="tab" id="tab-objects">
+    <div class="note">Объекты плана выбранного клипа: у каждого контур, свой слой и путь. Правки действуют только в этом клипе. Объект на кадре программы можно перетащить мышью.</div>
+    <div id="trackList" class="track-list"></div>
+  </section>
+
+  <section class="tab" id="tab-audit">
+    <div class="row" style="align-items:baseline"><span class="score" id="auditScore">—</span><span class="note" id="auditCounts"></span></div>
+    <div class="note">Правила склейки по А. Г. Соколову, измеренные по программе. Где 2D-правка может помочь, есть кнопка: она меняет программу так же, как это сделал бы режиссёр.</div>
+    <div id="auditList" class="vault"></div>
+  </section>
+
+  <section class="tab" id="tab-code">
+    <div class="note">Монтаж как текст PSL: клипы, их стиль и правки. Планы — факты компиляции, их не редактируют.</div>
+    <textarea id="code" spellcheck="false"></textarea>
+    <div class="row"><button id="applyCode" class="primary">Применить код</button><button id="revertCode">Вернуть</button></div>
+    <h3>Патч</h3>
+    <textarea id="patch" spellcheck="false" placeholder='clip("c2") { style: woodcut }&#10;clip("c3") { remove: true }'></textarea>
+    <button id="applyPatch">Применить патч</button>
+    <ul class="diags" id="diags"></ul>
+  </section>
+
+  <section class="tab" id="tab-shot">
+    <div id="shotInfo" class="stat">Нет программы.</div>
+    <h3>Палитра</h3>
+    <div class="swatches" id="palette"></div>
+  </section>
+
+  <section class="tab" id="tab-file">
+    <h3>Экспорт видео</h3>
+    <label class="field"><span>Формат</span><select id="exFormat"><option value="webm">WebM (VP9 + Opus)</option><option value="mp4">MP4 (H.264 + AAC)</option></select><output></output></label>
+    <label class="field"><span>Размер</span><select id="exSize">
+      <option value="360">640×360</option>
+      <option value="720" selected>1280×720</option>
+      <option value="1080">1920×1080</option>
+      <option value="source">как исходник</option>
+    </select><output></output></label>
+    <label class="field"><span>Кадров/с</span><select id="exFps"><option>24</option><option>25</option><option selected>30</option></select><output></output></label>
+    <label class="field"><span>Звук</span><input type="checkbox" id="exAudio" checked><output></output></label>
+    <div class="row"><button id="exportBtn" class="primary" disabled>Экспорт видео</button><button id="exCancel" disabled>Отмена</button></div>
+    <progress id="exProgress" max="1" value="0" hidden style="width:100%"></progress>
+    <div class="note" id="exNote">Кадры рисуются из программы (с правками и стилем), звук исходника режется тем же монтажом.</div>
+    <h3>Программа</h3>
+    <div class="row"><button id="saveJson" disabled>Скачать JSON</button><button id="savePsl" disabled>Скачать PSL</button></div>
+    <label class="file"><input type="file" id="importFile" accept=".json,application/json"><button type="button" id="importBtn" style="width:100%">Импорт программы (JSON)</button></label>
+    <h3>Хранилище (в этом браузере)</h3>
+    <button id="vaultSave" disabled>Сохранить программу</button>
+    <div id="vaultList" class="vault"></div>
+  </section>
+</aside>
+
+<footer>
+  <div class="tools">
+    <button id="undoBtn" disabled title="Ctrl+Z">Отменить</button>
+    <button id="redoBtn" disabled title="Ctrl+Shift+Z">Вернуть</button>
+    <span class="note" id="summary"></span>
+  </div>
+  <div id="strip"><div id="playhead" hidden></div></div>
+</footer>
+
+<script type="module" src="dist/video2pce.js"></script>
+</body>
+</html>

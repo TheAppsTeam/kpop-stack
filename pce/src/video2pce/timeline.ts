@@ -2,7 +2,7 @@
 // reordering and speed changes never lose track of the source (the MVP's split/merge did).
 // Every operation returns a new Program that shares the shots (read-only facts) with the old one,
 // so an undo stack only keeps clip lists.
-import { type Clip, type ClipEdits, clipDuration, defaultEdits, newId, type Program, type TrackEdit } from './ir.ts';
+import { type Clip, type ClipEdits, clipDuration, defaultEdits, type Program, type TrackEdit } from './ir.ts';
 
 export const MIN_CLIP = 0.1;
 export const SPEED_RANGE: [number, number] = [0.25, 4];
@@ -32,7 +32,14 @@ export function clipStart(program: Program, index: number): number {
 }
 
 const withClips = (p: Program, clips: Clip[]): Program => ({ ...p, clips });
-const copyClip = (c: Clip, id: string = newId('c')): Clip => ({ ...c, id, edits: structuredClone(c.edits) });
+/** The next free clip name: c1, c2, … (readable in the edit's text and in the audit). */
+export function nextClipId(p: Program): string {
+  const used = new Set(p.clips.map((c) => c.id));
+  let n = p.clips.length + 1;
+  while (used.has(`c${n}`)) n++;
+  return `c${n}`;
+}
+const copyClip = (c: Clip, id: string): Clip => ({ ...c, id, edits: structuredClone(c.edits) });
 const zoomAt = (e: ClipEdits, u: number) => Math.exp(Math.log(e.zoom) + (Math.log(e.zoomEnd) - Math.log(e.zoom)) * u);
 
 /** Split the clip playing at program time t; a zoom ramp is split where it is. */
@@ -42,7 +49,7 @@ export function splitAt(p: Program, t: number): Program | null {
   const c = loc.clip;
   if (loc.s - c.in < MIN_CLIP || c.out - loc.s < MIN_CLIP) return null;
   const z = zoomAt(c.edits, loc.u);
-  const a = copyClip(c, c.id), b = copyClip(c);
+  const a = copyClip(c, c.id), b = copyClip(c, nextClipId(p));
   a.out = loc.s; a.edits.zoomEnd = z;
   b.in = loc.s; b.edits.zoom = z;
   const clips = p.clips.slice();
@@ -101,7 +108,7 @@ export function duplicate(p: Program, i: number): Program {
   const c = p.clips[i];
   if (!c) return p;
   const clips = p.clips.slice();
-  clips.splice(i + 1, 0, copyClip(c));
+  clips.splice(i + 1, 0, copyClip(c, nextClipId(p)));
   return withClips(p, clips);
 }
 
@@ -110,7 +117,7 @@ export function insertShot(p: Program, shotId: string, at = p.clips.length): Pro
   const s = p.shots.find((x) => x.id === shotId);
   if (!s) return p;
   const clips = p.clips.slice();
-  clips.splice(Math.max(0, Math.min(clips.length, at)), 0, { id: newId('c'), shot: s.id, in: s.s0, out: s.s1, speed: 1, edits: defaultEdits() });
+  clips.splice(Math.max(0, Math.min(clips.length, at)), 0, { id: nextClipId(p), shot: s.id, in: s.s0, out: s.s1, speed: 1, edits: defaultEdits() });
   return withClips(p, clips);
 }
 
