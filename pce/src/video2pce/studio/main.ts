@@ -781,6 +781,10 @@ function download(blob: Blob, name: string) {
 let exportCtl: AbortController | null = null;
 async function exportVideo() {
   if (!program) return;
+  if (typeof VideoEncoder === 'undefined') {
+    $('exNote').textContent = 'Этот браузер не кодирует видео (нет WebCodecs). Программу можно сохранить как JSON или PSL и экспортировать в другом браузере.';
+    return;
+  }
   const size = $<HTMLSelectElement>('exSize').value;
   const hh = size === 'source' ? program.source.height : Number(size);
   const ww = size === 'source' ? program.source.width : Math.round(hh * program.aspect);

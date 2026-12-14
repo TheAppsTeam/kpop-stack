@@ -158,6 +158,29 @@ test('global motion of the panorama pan is recovered between two frames', () => 
   assert.ok(Math.abs(m.y) < 0.015, `y ${m.y}`);
 });
 
+test('a slow zoom over striped ground is not measured short (the aperture problem)', () => {
+  // The field's stripes only tell motion across them; trusted along them too, they pulled the
+  // zoom of shot 4 to 84 % of the truth, step after step.
+  const W = 320, H = 180;
+  let got = 0, want = 0;
+  for (const t of [9.4, 10.067, 10.733, 11.4]) {
+    const { m } = estimateMotion(lumaOf(frame(t, W, H)), lumaOf(frame(t + 1 / 6, W, H)));
+    got += Math.log(m.s);
+    want += Math.log(SYNTH_TRUTH.zoomAt(Math.floor(t * 30 + 1e-6) / 30) / SYNTH_TRUTH.zoomAt(Math.floor((t + 1 / 6) * 30 + 1e-6) / 30));
+  }
+  assert.ok(got / want > 0.92 && got / want < 1.08, `zoom measured at ${(got / want).toFixed(3)} of the truth`);
+});
+
+test('a ball flying sideways does not move a static camera', () => {
+  // At the top of its arc the ball moves 11 px between samples, beyond the block search window:
+  // its blocks match badly and must not drag the static colour-bar shot.
+  const W = 320, H = 180;
+  for (const t of [6.8, 8.133]) {
+    const { m } = estimateMotion(lumaOf(frame(t - 1 / 6, W, H)), lumaOf(frame(t, W, H)));
+    assert.ok(Math.abs(m.x) * H < 0.08 && Math.abs(m.y) * H < 0.08 && Math.abs(m.s - 1) < 5e-4, `t ${t}: ${JSON.stringify(m)}`);
+  }
+});
+
 test('onsets of the soundtrack match the clicks (10 ms RMS envelope)', () => {
   const sr = 16000;
   const env = rmsEnvelope(syntheticAudio(sr), sr);

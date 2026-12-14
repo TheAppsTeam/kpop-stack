@@ -80,23 +80,43 @@ function matchBlock(prev: Img, cur: Img, bx: number, by: number, bs: number, gx:
       if (s < best) { best = s; bdx = dx; bdy = dy; }
     }
   if (!Number.isFinite(best)) return null;
-  // Sub-pixel: one Lucas–Kanade step from the integer match. An exact match gives exactly zero
-  // (a parabola through SAD values is biased by asymmetric content and drifts a static camera).
+  // Sub-pixel: Lucas–Kanade from the integer match, the residual re-sampled (bilinear) at the
+  // current estimate. One step falls short of a fractional shift by 10–15 %, which a zoom (whose
+  // displacements differ across the frame by a pixel or less) turns into a scale bias that adds
+  // up along a shot. An exact match gives exactly zero (a parabola through SAD values is biased by
+  // asymmetric content and drifts a static camera).
   const W = prev.w, Hh = prev.h, pd = prev.data, cd = cur.data;
-  let gxx = 0, gxy = 0, gyy = 0, bx_ = 0, by_ = 0;
+  const n = bs * bs, gX = new Float64Array(n), gY = new Float64Array(n);
+  let gxx = 0, gxy = 0, gyy = 0;
   for (let j = 0; j < bs; j++)
     for (let i = 0; i < bs; i++) {
       const x = bx + bdx + i, y = by + bdy + j;
       const xl = Math.max(0, x - 1), xr = Math.min(W - 1, x + 1), yu = Math.max(0, y - 1), yd = Math.min(Hh - 1, y + 1);
       const gx = (pd[y * W + xr] - pd[y * W + xl]) / (xr - xl || 1), gy = (pd[yd * W + x] - pd[yu * W + x]) / (yd - yu || 1);
-      const r = pd[y * W + x] - cd[(by + j) * W + bx + i];
-      gxx += gx * gx; gxy += gx * gy; gyy += gy * gy; bx_ += gx * r; by_ += gy * r;
+      gX[j * bs + i] = gx; gY[j * bs + i] = gy;
+      gxx += gx * gx; gxy += gx * gy; gyy += gy * gy;
     }
   const det = gxx * gyy - gxy * gxy;
   let ux = 0, uy = 0;
   if (det > 1e-10) {
-    ux = Math.max(-0.6, Math.min(0.6, -(gyy * bx_ - gxy * by_) / det));
-    uy = Math.max(-0.6, Math.min(0.6, -(gxx * by_ - gxy * bx_) / det));
+    for (let it = 0; it < 4; it++) {
+      // prev at (x + ux, y + uy): bilinear between the integer match and its neighbours.
+      const ox = ux < 0 ? -1 : 1, oy = uy < 0 ? -1 : 1, fx = Math.abs(ux), fy = Math.abs(uy);
+      let bx_ = 0, by_ = 0;
+      for (let j = 0; j < bs; j++)
+        for (let i = 0; i < bs; i++) {
+          const x = bx + bdx + i, y = by + bdy + j;
+          const x1 = Math.max(0, Math.min(W - 1, x + ox)), y1 = Math.max(0, Math.min(Hh - 1, y + oy));
+          const top = pd[y * W + x] + (pd[y * W + x1] - pd[y * W + x]) * fx;
+          const bot = pd[y1 * W + x] + (pd[y1 * W + x1] - pd[y1 * W + x]) * fx;
+          const r = top + (bot - top) * fy - cd[(by + j) * W + bx + i];
+          bx_ += gX[j * bs + i] * r; by_ += gY[j * bs + i] * r;
+        }
+      const dux = -(gyy * bx_ - gxy * by_) / det, duy = -(gxx * by_ - gxy * bx_) / det;
+      ux = Math.max(-0.6, Math.min(0.6, ux + dux));
+      uy = Math.max(-0.6, Math.min(0.6, uy + duy));
+      if (Math.abs(dux) + Math.abs(duy) < 1e-3) break;
+    }
   }
   return { dx: bdx + ux, dy: bdy + uy, sad: best / (bs * bs) };
 }
@@ -106,7 +126,7 @@ function matchBlock(prev: Img, cur: Img, bx: number, by: number, bs: number, gx:
  * ratio to the larger. Flat blocks and blocks with a single edge direction (stripes, bars) cannot
  * tell their motion along the edge (the aperture problem) and would bias the camera: they are skipped.
  */
-function blockCorner(im: Img, bx: number, by: number, bs: number): { lmin: number; ratio: number } {
+function blockCorner(im: Img, bx: number, by: number, bs: number): { lmin: number; ratio: number; g: [number, number, number] } {
   const W = im.w, d = im.data;
   let sxx = 0, syy = 0, sxy = 0;
   for (let j = 0; j < bs; j++)
@@ -116,7 +136,10 @@ function blockCorner(im: Img, bx: number, by: number, bs: number): { lmin: numbe
       sxx += gx * gx; syy += gy * gy; sxy += gx * gy;
     }
   const a = (sxx + syy) / 2, b = Math.sqrt(((sxx - syy) / 2) ** 2 + sxy * sxy);
-  return { lmin: (a - b) / (bs * bs), ratio: (a - b) / Math.max(1e-12, a + b) };
+  // The tensor scaled by its larger eigenvalue (a corner ≈ identity, an edge ≈ n nᵀ), plus a small
+  // floor so that no block is blind in any direction.
+  const k = 1 / Math.max(1e-12, a + b), floor = 0.02;
+  return { lmin: (a - b) / (bs * bs), ratio: (a - b) / Math.max(1e-12, a + b), g: [sxx * k + floor, sxy * k, syy * k + floor] };
 }
 
 /**
@@ -125,38 +148,77 @@ function blockCorner(im: Img, bx: number, by: number, bs: number): { lmin: numbe
  * least-squares average; IRLS with Cauchy weights then refines a translation and a similarity, and
  * the similarity is kept only if it explains the blocks clearly better (a static or panning camera
  * must not pick up zoom from noise, which would accumulate along the shot).
+ *
+ * A block is trusted only along the directions its texture pins down: an edge or a stripe tells
+ * the motion across it, not along it (the aperture problem), and along it the matcher just returns
+ * the prediction from the coarser level. So every residual is measured with the block's normalised
+ * structure tensor `g` (xx, xy, yy per block): without it, blocks on stripes pulled a slow zoom
+ * 15 % short, shot after shot.
  */
-function robustMotion(src: number[], dst: number[], tau: number): { m: Sim; inliers: number } {
+function robustMotion(src: number[], dst: number[], g: number[], tau: number): { m: Sim; inliers: number } {
   const n = src.length / 2;
+  const maha = (i: number, ex: number, ey: number) => g[3 * i] * ex * ex + 2 * g[3 * i + 1] * ex * ey + g[3 * i + 2] * ey * ey;
+  // Corner-like blocks propose a start (an edge's displacement is arbitrary along the edge).
+  const cornerish = (i: number) => {
+    const a = (g[3 * i] + g[3 * i + 2]) / 2, b = Math.sqrt(((g[3 * i] - g[3 * i + 2]) / 2) ** 2 + g[3 * i + 1] ** 2);
+    return a - b >= 0.2 * (a + b);
+  };
+  let proposers = Array.from({ length: n }, (_, i) => i).filter(cornerish);
+  if (proposers.length < 3) proposers = Array.from({ length: n }, (_, i) => i);
   let best = -1, bx = 0, by = 0, bnorm = Infinity;
-  for (let i = 0; i < n; i++) {
+  const agree = (1.5 * tau) ** 2;
+  for (const i of proposers) {
     const dx = dst[2 * i] - src[2 * i], dy = dst[2 * i + 1] - src[2 * i + 1];
     let c = 0;
-    for (let j = 0; j < n; j++) if (Math.hypot(dst[2 * j] - src[2 * j] - dx, dst[2 * j + 1] - src[2 * j + 1] - dy) < 1.5 * tau) c++;
+    for (let j = 0; j < n; j++) if (maha(j, dst[2 * j] - src[2 * j] - dx, dst[2 * j + 1] - src[2 * j + 1] - dy) < agree) c++;
     const nn = Math.hypot(dx, dy);
     if (c > best || (c === best && nn < bnorm)) { best = c; bx = dx; by = dy; bnorm = nn; }
   }
   const w = new Float64Array(n);
-  const weigh = (m: Sim) => {
+  // Cauchy weights, then (hard) none at all beyond 3 τ: a Cauchy outlier still pulls with a force
+  // of about 1/e, and a ball bouncing over a static shot would make its camera creep.
+  const weigh = (m: Sim, hard = false) => {
     let cost = 0;
     for (let i = 0; i < n; i++) {
       const [x, y] = applySim(m, src[2 * i], src[2 * i + 1]);
-      const e = Math.hypot(x - dst[2 * i], y - dst[2 * i + 1]) / tau;
-      w[i] = 1 / (1 + e * e);
-      cost += Math.log(1 + e * e);
+      const e2 = maha(i, x - dst[2 * i], y - dst[2 * i + 1]) / (tau * tau);
+      w[i] = hard && e2 > 9 ? 0 : 1 / (1 + e2);
+      cost += Math.log(1 + e2);
     }
     return cost;
+  };
+  // Weighted least squares with a 2×2 weight per block: Σ wᵢ (M pᵢ − qᵢ)ᵀ gᵢ (M pᵢ − qᵢ).
+  const fitTranslation = (m: Sim): Sim => {
+    let a = 0, b = 0, c = 0, rx = 0, ry = 0;
+    for (let i = 0; i < n; i++) {
+      const gxx = w[i] * g[3 * i], gxy = w[i] * g[3 * i + 1], gyy = w[i] * g[3 * i + 2];
+      const dx = dst[2 * i] - src[2 * i], dy = dst[2 * i + 1] - src[2 * i + 1];
+      a += gxx; b += gxy; c += gyy; rx += gxx * dx + gxy * dy; ry += gxy * dx + gyy * dy;
+    }
+    const det = a * c - b * b;
+    return det > 1e-12 ? { s: 1, r: 0, x: (c * rx - b * ry) / det, y: (a * ry - b * rx) / det } : m;
+  };
+  const fitSimilarity = (m: Sim): Sim => {
+    // M p = [a −b; b a] p + t, unknowns (a, b, tx, ty); per block J = [[x, −y, 1, 0], [y, x, 0, 1]].
+    const N = new Float64Array(16), R = new Float64Array(4);
+    for (let i = 0; i < n; i++) {
+      const x = src[2 * i], y = src[2 * i + 1], qx = dst[2 * i], qy = dst[2 * i + 1];
+      const g00 = w[i] * g[3 * i], g01 = w[i] * g[3 * i + 1], g11 = w[i] * g[3 * i + 2];
+      const J0 = [x, -y, 1, 0], J1 = [y, x, 0, 1];
+      const gq0 = g00 * qx + g01 * qy, gq1 = g01 * qx + g11 * qy;
+      for (let r = 0; r < 4; r++) {
+        R[r] += J0[r] * gq0 + J1[r] * gq1;
+        for (let c = 0; c < 4; c++) N[r * 4 + c] += J0[r] * (g00 * J0[c] + g01 * J1[c]) + J1[r] * (g01 * J0[c] + g11 * J1[c]);
+      }
+    }
+    const th = solve4(N, R);
+    return th ? { s: Math.hypot(th[0], th[1]), r: Math.atan2(th[1], th[0]), x: th[2], y: th[3] } : m;
   };
   const irls = (full: boolean): { m: Sim; cost: number } => {
     let m: Sim = { s: 1, r: 0, x: bx, y: by };
     for (let it = 0; it < 10; it++) {
-      weigh(m);
-      if (full) m = fitSim(src, dst, w);
-      else {
-        let sw = 0, sx = 0, sy = 0;
-        for (let i = 0; i < n; i++) { sw += w[i]; sx += w[i] * (dst[2 * i] - src[2 * i]); sy += w[i] * (dst[2 * i + 1] - src[2 * i + 1]); }
-        if (sw > 0) m = { s: 1, r: 0, x: sx / sw, y: sy / sw };
-      }
+      weigh(m, it >= 6);
+      m = full ? fitSimilarity(m) : fitTranslation(m);
     }
     return { m, cost: weigh(m) };
   };
@@ -165,9 +227,31 @@ function robustMotion(src: number[], dst: number[], tau: number): { m: Sim; inli
   let inl = 0;
   for (let i = 0; i < n; i++) {
     const [x, y] = applySim(pick.m, src[2 * i], src[2 * i + 1]);
-    if (Math.hypot(x - dst[2 * i], y - dst[2 * i + 1]) < 2 * tau) inl++;
+    if (maha(i, x - dst[2 * i], y - dst[2 * i + 1]) < (2 * tau) ** 2) inl++;
   }
   return { m: pick.m, inliers: n ? inl / n : 0 };
+}
+
+/** Solve the 4×4 system N θ = R (Gaussian elimination with partial pivoting); null if singular. */
+function solve4(N: Float64Array, R: Float64Array): number[] | null {
+  const A = Array.from({ length: 4 }, (_, r) => [N[r * 4], N[r * 4 + 1], N[r * 4 + 2], N[r * 4 + 3], R[r]]);
+  for (let c = 0; c < 4; c++) {
+    let p = c;
+    for (let r = c + 1; r < 4; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    if (Math.abs(A[p][c]) < 1e-12) return null;
+    [A[c], A[p]] = [A[p], A[c]];
+    for (let r = c + 1; r < 4; r++) {
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k < 5; k++) A[r][k] -= f * A[c][k];
+    }
+  }
+  const x = [0, 0, 0, 0];
+  for (let r = 3; r >= 0; r--) {
+    let v = A[r][4];
+    for (let k = r + 1; k < 4; k++) v -= A[r][k] * x[k];
+    x[r] = v / A[r][r];
+  }
+  return x;
 }
 
 /**
@@ -194,7 +278,7 @@ export function estimateMotion(prev: Img, cur: Img): { m: Sim; inliers: number; 
     }
   // 2. Blocks at half resolution around the global shift.
   const level = (pa: Img, ca: Img, predict: (x: number, y: number) => [number, number], r: number) => {
-    const bs = 8, src: number[] = [], dst: number[] = [];
+    const bs = 8, found: { cx: number; cy: number; dx: number; dy: number; sad: number; g: [number, number, number] }[] = [];
     for (let by = 2; by + bs <= ca.h - 2; by += bs)
       for (let bx = 2; bx + bs <= ca.w - 2; bx += bs) {
         const cs = blockCorner(ca, bx, by, bs);
@@ -202,22 +286,32 @@ export function estimateMotion(prev: Img, cur: Img): { m: Sim; inliers: number; 
         const cx = bx + bs / 2, cy = by + bs / 2;
         const [px, py] = predict(cx, cy);
         const mt = matchBlock(pa, ca, bx, by, bs, px - cx, py - cy, r);
-        if (!mt) continue;
-        src.push(cx / ca.h, cy / ca.h);
-        dst.push((cx + mt.dx) / ca.h, (cy + mt.dy) / ca.h);
+        if (mt) found.push({ cx, cy, dx: mt.dx, dy: mt.dy, sad: mt.sad, g: cs.g });
       }
-    return { src, dst };
+    // A block whose best match is poor did not find itself: it is on something that moved further
+    // than the search window (a ball at the top of its arc). Its clipped displacement looks small and
+    // would not stand out as an outlier, so it is dropped here.
+    const sads = found.map((f) => f.sad).sort((a, b) => a - b);
+    const limit = Math.max(0.02, 3 * (sads[sads.length >> 1] ?? 0));
+    const src: number[] = [], dst: number[] = [], g: number[] = [];
+    for (const f of found) {
+      if (f.sad > limit) continue;
+      src.push(f.cx / ca.h, f.cy / ca.h);
+      dst.push((f.cx + f.dx) / ca.h, (f.cy + f.dy) / ca.h);
+      g.push(...f.g);
+    }
+    return { src, dst, g };
   };
   const g1 = level(p1, c1, (x, y) => [x + gx * 2, y + gy * 2], 2);
   if (g1.src.length < 12) {
     // Too little texture to trust blocks: the global shift alone.
     return { m: { s: 1, r: 0, x: (gx * 4) / H, y: (gy * 4) / H }, inliers: 0, blocks: g1.src.length / 2 };
   }
-  const f1 = robustMotion(g1.src, g1.dst, 1.5 / p1.h);
+  const f1 = robustMotion(g1.src, g1.dst, g1.g, 1.5 / p1.h);
   // 3. Refine at full resolution, predicting each block from the half-resolution fit.
   const g0 = level(prev, cur, (x, y) => { const [u, v] = applySim(f1.m, x / H, y / H); return [u * H, v * H]; }, 2);
   if (g0.src.length < 12) return { m: f1.m, inliers: f1.inliers, blocks: g0.src.length / 2 };
-  const f0 = robustMotion(g0.src, g0.dst, 1 / H);
+  const f0 = robustMotion(g0.src, g0.dst, g0.g, 1 / H);
   return { m: f0.m, inliers: f0.inliers, blocks: g0.src.length / 2 };
 }
 

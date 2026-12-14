@@ -173,7 +173,10 @@ async function compileShot(
       const [x, y] = applySim(r, cx, cy);
       ex0 = Math.min(ex0, x); ey0 = Math.min(ey0, y); ex1 = Math.max(ex1, x); ey1 = Math.max(ey1, y);
     }
-  const extent: Rect = [Math.max(-aspect, ex0) - 0.02, Math.max(-1, ey0) - 0.02, Math.min(2 * aspect, ex1) + 0.02, Math.min(2, ey1) + 0.02];
+  // On the work pixel grid: with a still camera the plate's pixels are the frames' own pixels, not
+  // resampled between them (a half-pixel blur of fine texture would show up as false objects).
+  const lo = (v: number) => Math.floor(v * H) / H, hi = (v: number) => Math.ceil(v * H) / H;
+  const extent: Rect = [lo(Math.max(-aspect, ex0) - 0.02), lo(Math.max(-1, ey0) - 0.02), hi(Math.min(2 * aspect, ex1) + 0.02), hi(Math.min(2, ey1) + 0.02)];
 
   // Keyframes: evenly spread samples, first and last included.
   const K = Math.min(m, Math.max(2, Math.min(o.maxKeys, Math.ceil((s1 - s0) * o.keysPerSecond) + 1)));
